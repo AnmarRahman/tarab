@@ -707,6 +707,8 @@ class SettingsPage(QWidget):
         c.addLayout(row)
         v.addWidget(f)
 
+        v.addWidget(JellyfinCard(main))
+
         v.addWidget(label("Discord bot: control Tarab from your phone", "h2"))
         v.addWidget(main.phone)
         v.addStretch(1)
@@ -716,3 +718,104 @@ class SettingsPage(QWidget):
     def refresh(self):
         lib = self.main.lib
         self.root.setText(lib.root if lib else "No folder chosen yet")
+
+
+# ====================================================================== jellyfin card
+class JellyfinCard(QFrame):
+    """Settings → Jellyfin: server address, API key, and 'scan now'."""
+
+    def __init__(self, main):
+        super().__init__()
+        from PySide6.QtWidgets import QCheckBox, QComboBox
+        from . import botconfig
+        self.main = main
+        self.setObjectName("card")
+        c = QVBoxLayout(self); c.setContentsMargins(18, 14, 18, 16); c.setSpacing(8)
+        c.addWidget(label("Jellyfin", "h2"))
+        c.addWidget(label("Lets Tarab (and /scan in Discord) tell Jellyfin to scan your libraries. Create a key in "
+                          "Jellyfin: Dashboard → API Keys → +, name it “Tarab”, then paste it here. Tarab only "
+                          "starts scans; it doesn't change Jellyfin's settings.", "subtle", wrap=True))
+        row = FlowLayout()
+        row.addWidget(QLabel("Server address:"))
+        self.url = QLineEdit(botconfig.load().get("jellyfin_url") or "http://localhost:8096")
+        self.url.setMinimumWidth(240)
+        self.url.setToolTip("On the PC that runs Jellyfin: http://localhost:8096. Elsewhere: http://<its IP>:8096")
+        row.addWidget(self.url)
+        c.addLayout(row)
+        row = FlowLayout()
+        self.key = QLineEdit(); self.key.setEchoMode(QLineEdit.Password); self.key.setMinimumWidth(240)
+        self.key.setPlaceholderText("Paste the Jellyfin API key (stored encrypted on this PC)")
+        row.addWidget(self.key)
+        b = primary(QPushButton("Save")); b.clicked.connect(self._save); row.addWidget(b)
+        b = QPushButton("Forget key"); b.clicked.connect(self._forget); row.addWidget(b)
+        c.addLayout(row)
+        self.state = label("", wrap=True); c.addWidget(self.state)
+        self.auto = QCheckBox("After Tarab or the Discord bot changes your music, ask Jellyfin to scan it")
+        self.auto.setChecked(bool(botconfig.load().get("jellyfin_autoscan", True)))
+        self.auto.toggled.connect(lambda on: botconfig.update(jellyfin_autoscan=bool(on)))
+        c.addWidget(self.auto)
+        row = FlowLayout()
+        b = QPushButton("Test connection"); b.clicked.connect(self._test); row.addWidget(b)
+        b = primary(QPushButton("Scan all libraries now")); b.clicked.connect(lambda: self._scan(None)); row.addWidget(b)
+        self.libs = QComboBox(); self.libs.setMinimumWidth(160); self.libs.setToolTip("Test connection fills this list")
+        row.addWidget(self.libs)
+        b = QPushButton("Scan this library"); b.clicked.connect(lambda: self._scan(self.libs.currentData()))
+        row.addWidget(b)
+        c.addLayout(row)
+        self._show_state()
+
+    def _show_state(self, extra: str = ""):
+        from . import botconfig
+        has = botconfig.has_secret("jellyfin_key")
+        self.state.setText(("✔ An API key is saved (encrypted for this Windows user)." if has else
+                            "No API key saved yet.") + (f"  {extra}" if extra else ""))
+
+    def _save(self):
+        from . import botconfig
+        botconfig.update(jellyfin_url=self.url.text().strip().rstrip("/"))
+        if self.key.text().strip():
+            botconfig.save_secret("jellyfin_key", self.key.text())
+            self.key.clear()
+        self._show_state()
+        self._test()
+        from .gui_phone import bot_pid
+        if bot_pid():
+            QMessageBox.information(self, "Jellyfin", "Saved. Restart the Discord bot (Discord bot section → "
+                                                      "Restart) so /scan uses it.")
+
+    def _forget(self):
+        from . import botconfig
+        botconfig.forget_secret("jellyfin_key")
+        self._show_state()
+
+    def _test(self):
+        from . import botconfig
+        from .jellyfin import Jellyfin
+        botconfig.update(jellyfin_url=self.url.text().strip().rstrip("/"))
+
+        def work(progress=None):
+            jf = Jellyfin()
+            return jf.server_name(), jf.libraries()
+
+        def done(res):
+            name, libs = res
+            self.libs.clear()
+            for l in libs:
+                self.libs.addItem(f"{l.name} ({l.kind or 'mixed'})", l.id)
+            self._show_state(f"Connected to {name}: {len(libs)} libraries ({', '.join(l.name for l in libs)}).")
+        self.main.run_bg(work, on_done=done)
+
+    def _scan(self, lib_id):
+        from .jellyfin import Jellyfin
+
+        def work(progress=None):
+            jf = Jellyfin()
+            if lib_id:
+                lib = next((l for l in jf.libraries() if l.id == lib_id), None)
+                if lib:
+                    jf.scan(lib)
+                    return f"Jellyfin is scanning “{lib.name}”."
+            jf.scan_all()
+            return "Jellyfin is scanning all libraries."
+        self.main.run_bg(work, on_done=lambda msg: self._show_state(msg + " Progress shows in Jellyfin's "
+                                                                          "dashboard and with /scan in Discord."))

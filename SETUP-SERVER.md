@@ -93,6 +93,10 @@ Other commands:
   it from the list. Set `from_library` to True to take it out of the whole library instead: out of
   every playlist, and the file goes to the quarantine folder (not deleted). The bot shows what will
   happen and waits for you to press **Remove**.
+- `/scan` asks Jellyfin to scan for new and changed files: all libraries, or pick one (Music, Movies,
+  TV Shows) from the list. The bot shows the progress and tells you when it's done. Needs a Jellyfin
+  API key in Tarab: **Settings → Jellyfin** (create it in Jellyfin: Dashboard → API Keys → +). With the
+  key saved, the bot also asks Jellyfin to scan your music by itself after every change it makes.
 - `/undo` reverses the bot's last change.
 - `/status` shows whether everything is set up.
 - `/update` updates Tarab itself (from GitHub) and yt-dlp, then restarts the bot. Try this first

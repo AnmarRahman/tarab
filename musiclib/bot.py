@@ -19,6 +19,7 @@ from discord import app_commands
 
 from . import botconfig
 from . import downloader as dl
+from . import jellyfin
 from .ops import LibraryBusy
 from .service import MusicService, PlaylistRef, Proposal, Removal
 
@@ -168,8 +169,8 @@ class ProposalView(discord.ui.View):
                 bits.append(f"playlist **{p.playlist.name}** updated")
             if c.get("quarantine"):
                 bits.append(f"{c['quarantine']} file(s) set aside in quarantine")
-            msg = "✅ Done: " + ", ".join(bits) + ".\nJellyfin shows it after its next library scan. " \
-                  "Changed your mind? `/undo`"
+            msg = "✅ Done: " + ", ".join(bits) + "." + await self.bot.jellyfin_after_change() + \
+                  "\nChanged your mind? `/undo`"
         await interaction.edit_original_response(content=msg, embed=self.embed(), view=None)
 
     def _retry_view(self):
@@ -252,7 +253,7 @@ class RemoveView(discord.ui.View):
             msg = "Nothing to change: it wasn't there any more."
         else:
             msg = "🗑️ Done." + (" The file is in the quarantine folder." if self.rem.from_library else "") + \
-                  "\nJellyfin updates after its next library scan. Changed your mind? `/undo`"
+                  await self.bot.jellyfin_after_change() + "\nChanged your mind? `/undo`"
         await interaction.edit_original_response(content=msg, embed=self.embed(), view=None)
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, emoji="✖️")
@@ -295,7 +296,8 @@ class UndoView(discord.ui.View):
             await interaction.edit_original_response(
                 content="Undone, except:\n" + "\n".join(f"• {p}" for p in problems[:10])[:1800])
         else:
-            await interaction.edit_original_response(content=f"↩️ Undone: {self.batch.get('title', '')}")
+            note = await self.bot.jellyfin_after_change()
+            await interaction.edit_original_response(content=f"↩️ Undone: {self.batch.get('title', '')}{note}")
 
     @discord.ui.button(label="Keep it", style=discord.ButtonStyle.secondary)
     async def keep(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -332,6 +334,12 @@ class MusicBot(discord.Client):
     async def on_guild_join(self, guild):
         self.tree.copy_global_to(guild=guild)
         await self.tree.sync(guild=guild)
+
+    # -------------------------------------------------------------- jellyfin
+    async def jellyfin_after_change(self) -> str:
+        """Ask Jellyfin to scan the music library after a change (if set up); returns a note."""
+        note = await asyncio.to_thread(jellyfin.autoscan_music, self.service.root)
+        return f"\n🔄 {note}" if note else "\nJellyfin shows it after its next library scan (or use `/scan`)."
 
     # -------------------------------------------------------------- checks
     def allowed(self, user_id: int, channel_id: int) -> str | None:
@@ -433,7 +441,7 @@ def register_commands(bot: MusicBot):
         await interaction.response.send_message(
             "🎵 This is now the music channel. Paste a YouTube or YouTube Music link here (a song or a whole "
             "playlist, optionally followed by a playlist name), or use `/add`. Also: `/newplaylist`, "
-            "`/remove`, `/playlists`, `/show`, `/undo`, `/update`.")
+            "`/remove`, `/playlists`, `/show`, `/scan`, `/undo`, `/update`.")
 
     @tree.command(name="add", description="Download a YouTube / YouTube Music song or playlist into your library")
     @app_commands.describe(link="YouTube or YouTube Music link", playlist="Playlist to add it to (optional)")
@@ -460,8 +468,70 @@ def register_commands(bot: MusicBot):
                 jid, ref = await asyncio.to_thread(bot.service.create_playlist, name)
         except (dl.DownloadError, LibraryBusy) as e:
             return await interaction.followup.send(f"⚠️ {e}")
+        note = await bot.jellyfin_after_change()
         await interaction.followup.send(f"➕ Created the playlist **{ref.name}** (empty). Add songs with "
-                                        f"`/add` and pick it, or paste a link followed by `{ref.name}`.")
+                                        f"`/add` and pick it, or paste a link followed by `{ref.name}`.{note}")
+
+    async def library_autocomplete(interaction: discord.Interaction, current: str):
+        out = [app_commands.Choice(name="All libraries", value="__all__")]
+        try:
+            libs = await asyncio.to_thread(lambda: jellyfin.Jellyfin().libraries())
+        except jellyfin.JellyfinError:
+            return out
+        cur = current.strip().casefold()
+        out += [app_commands.Choice(name=f"{l.name} ({l.kind or 'mixed'})"[:100], value=l.id)
+                for l in libs if not cur or cur in l.name.casefold()]
+        return out[:25]
+
+    @tree.command(name="scan", description="Ask Jellyfin to scan for new and changed files (all libraries or one)")
+    @app_commands.describe(library="Which library (default: all of them)")
+    @app_commands.autocomplete(library=library_autocomplete)
+    async def scan_cmd(interaction: discord.Interaction, library: str | None = None):
+        if await deny(interaction):
+            return
+        await interaction.response.defer()
+        try:
+            jf = jellyfin.Jellyfin()
+            if library and library != "__all__":
+                lib = await asyncio.to_thread(jf.find_library, library)
+                if not lib:
+                    return await interaction.followup.send(f"Jellyfin has no library called “{library}”.")
+                await asyncio.to_thread(jf.scan, lib)
+                what = f"**{lib.name}**"
+            else:
+                await asyncio.to_thread(jf.scan_all)
+                what = "**all libraries**"
+        except jellyfin.JellyfinError as e:
+            return await interaction.followup.send(f"⚠️ {e}")
+        status = await interaction.channel.send(f"🔄 Jellyfin is scanning {what}…")
+        await interaction.followup.send(f"Started a scan of {what}.", ephemeral=True)
+        bot.loop.create_task(_follow_scan(jf, status, what))
+
+    async def _follow_scan(jf, status, what):
+        """Edit the status message with the scan's progress until Jellyfin is done (max 1 hour)."""
+        seen_running, last = False, ""
+        await asyncio.sleep(3)
+        for _ in range(720):
+            try:
+                st = await asyncio.to_thread(jf.state)
+            except jellyfin.JellyfinError as e:
+                await status.edit(content=f"⚠️ Lost contact with Jellyfin while scanning {what}: {e}")
+                return
+            if st.running:
+                seen_running = True
+                text = f"🔄 Jellyfin is scanning {what}… " + (f"{st.percent:.0f}%" if st.percent is not None else "")
+                if text != last:
+                    last = text
+                    try:
+                        await status.edit(content=text)
+                    except discord.HTTPException:
+                        pass
+            elif seen_running or _ > 2:
+                await status.edit(content=f"✅ Jellyfin finished scanning {what}. New and changed files show up "
+                                          "in Finamp now (pull down to refresh).")
+                return
+            await asyncio.sleep(5)
+        await status.edit(content=f"🔄 Jellyfin is still scanning {what}; check its dashboard for progress.")
 
     @tree.command(name="playlists", description="List your playlists")
     async def playlists_cmd(interaction: discord.Interaction):

@@ -235,6 +235,14 @@ It needs three free tools, which the app downloads itself from their official Gi
 
 Either way it is one undoable batch, and nothing is deleted.
 
+## Jellyfin scans
+
+**Settings → Jellyfin:** the server address (`http://localhost:8096` on the PC that runs Jellyfin) and an
+API key (Jellyfin: Dashboard → API Keys → +; stored encrypted). Then **Scan all libraries now**, or one
+library, from the app, and `/scan` in Discord (all libraries or one, with progress). With the key saved,
+Tarab and the bot ask Jellyfin to scan the music library after every change they make (can be switched off).
+Tarab only starts scans; it never changes Jellyfin's settings.
+
 ## Updates
 
 Tarab updates itself from this repository's GitHub releases: click **Check for updates…** in the

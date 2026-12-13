@@ -416,6 +416,98 @@ class ToolSetupTests(unittest.TestCase):
             toolsetup.expected_hash("nothing here", "x.exe")
 
 
+class JellyfinTests(unittest.TestCase):
+    """Tarab's Jellyfin client against a small stand-in server that answers like Jellyfin."""
+
+    def test_scan_all_one_and_progress(self):
+        import http.server
+        import json
+        import threading
+        from musiclib import jellyfin
+        calls, state = [], {"running": False}
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, code, obj=None):
+                body = json.dumps(obj).encode() if obj is not None else b""
+                self.send_response(code); self.send_header("Content-Length", str(len(body))); self.end_headers()
+                self.wfile.write(body)
+
+            def _auth(self):
+                if self.headers.get("Authorization") != 'MediaBrowser Token="good-key"':
+                    self._send(401); return False
+                return True
+
+            def do_GET(self):
+                if not self._auth():
+                    return
+                if self.path == "/System/Info":
+                    return self._send(200, {"ServerName": "Test-Server", "Version": "12.4.0"})
+                if self.path == "/Library/VirtualFolders":
+                    return self._send(200, [
+                        {"Name": "Music", "CollectionType": "music", "ItemId": "m1",
+                         "Locations": [r"C:\\Music\\MUSIC PLAYLISTS FULL"], "RefreshStatus": "Idle"},
+                        {"Name": "Movies", "CollectionType": "movies", "ItemId": "v1", "Locations": [r"D:\\Movies"],
+                         "RefreshStatus": "Active" if state["running"] else "Idle",
+                         "RefreshProgress": 40.0 if state["running"] else None},
+                        {"Name": "TV Shows", "CollectionType": "tvshows", "ItemId": "t1", "Locations": [r"D:\\TV"]}])
+                if self.path.startswith("/ScheduledTasks"):
+                    return self._send(200, [{"Key": "RefreshLibrary", "State": "Running" if state["running"] else "Idle",
+                                             "CurrentProgressPercentage": 40.0 if state["running"] else None}])
+                self._send(404)
+
+            def do_POST(self):
+                if not self._auth():
+                    return
+                calls.append(self.path)
+                state["running"] = True
+                self._send(204)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            with self.assertRaises(jellyfin.JellyfinError):
+                jellyfin.Jellyfin(url, "bad-key").libraries()
+            jf = jellyfin.Jellyfin(url, "good-key")
+            self.assertIn("Test-Server", jf.server_name())
+            libs = jf.libraries()
+            self.assertEqual([l.kind for l in libs], ["music", "movies", "tvshows"])
+            self.assertEqual(jf.find_library("movies").name, "Movies")
+            self.assertEqual(jf.find_library("TV Shows").id, "t1")
+            self.assertEqual(jf.music_library(r"C:\\Music\\MUSIC PLAYLISTS FULL").id, "m1")
+            self.assertEqual(jf.music_library(r"M:\\MUSIC PLAYLISTS FULL").id, "m1")   # other PC: first music library
+            self.assertFalse(jf.state().running)
+            jf.scan(jf.find_library("movies"))
+            self.assertTrue(calls[-1].startswith("/Items/v1/Refresh?Recursive=true"))
+            self.assertIn("ReplaceAllMetadata=false", calls[-1])
+            st = jf.state()
+            self.assertTrue(st.running); self.assertEqual(st.percent, 40.0)
+            jf.scan_all()
+            self.assertEqual(calls[-1], "/Library/Refresh")
+        finally:
+            srv.shutdown(); srv.server_close()
+        with self.assertRaises(jellyfin.JellyfinError):
+            jellyfin.Jellyfin("http://127.0.0.1:9", "good-key").libraries()     # nothing listening
+
+    def test_key_is_stored_encrypted(self):
+        tmp = tempfile.mkdtemp(prefix="tarab-jf-")
+        try:
+            with mock.patch.dict(os.environ, {"APPDATA": tmp}):
+                from musiclib import botconfig, jellyfin
+                self.assertFalse(jellyfin.configured())
+                botconfig.save_secret("jellyfin_key", "abc123secret")
+                with open(os.path.join(tmp, "MusicLibraryTidy", "jellyfin_key.bin"), "rb") as f:
+                    self.assertNotIn(b"abc123secret", f.read())
+                self.assertEqual(botconfig.load_secret("jellyfin_key"), "abc123secret")
+                self.assertTrue(jellyfin.configured())
+                self.assertEqual(jellyfin.autoscan_music(None)[:1], "(")   # localhost:8096 not running here
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class BotWiringTests(unittest.TestCase):
     def test_token_roundtrip_and_commands(self):
         tmp = tempfile.mkdtemp(prefix="musiclib-cfg-")
@@ -440,7 +532,7 @@ class BotWiringTests(unittest.TestCase):
                     await b.close()
                     return names, why
                 names, why = asyncio.run(build())
-                self.assertEqual(names, ["add", "link", "newplaylist", "playlists", "remove", "show", "status", "undo", "update"])
+                self.assertEqual(names, ["add", "link", "newplaylist", "playlists", "remove", "scan", "show", "status", "undo", "update"])
                 self.assertIn("owner", why[0])
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

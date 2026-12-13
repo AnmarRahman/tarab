@@ -29,6 +29,8 @@ DEFAULTS = {
     "channel_id": None,      # Discord channel set with /link
     "owner_id": None,        # the only Discord user the bot obeys
     "ytdlp_path": "",        # optional: full path of yt-dlp.exe
+    "jellyfin_url": "http://localhost:8096",   # the Jellyfin server (localhost when Tarab runs on it)
+    "jellyfin_autoscan": True,                 # ask Jellyfin to scan the music library after each change
 }
 
 
@@ -108,6 +110,38 @@ def has_token() -> bool:
 def forget_token() -> None:
     try:
         os.remove(_token_path())
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- other secrets (same DPAPI encryption)
+def _secret_path(name: str) -> str:
+    return os.path.join(config_dir(), f"{name}.bin")
+
+
+def save_secret(name: str, value: str) -> None:
+    value = value.strip()
+    if not value:
+        raise ValueError("empty value")
+    with open(_secret_path(name), "wb") as f:
+        f.write(_dpapi(value.encode("utf-8"), True))
+
+
+def load_secret(name: str) -> str | None:
+    try:
+        with open(_secret_path(name), "rb") as f:
+            return _dpapi(f.read(), False).decode("utf-8")
+    except OSError:
+        return None
+
+
+def has_secret(name: str) -> bool:
+    return os.path.exists(_secret_path(name))
+
+
+def forget_secret(name: str) -> None:
+    try:
+        os.remove(_secret_path(name))
     except OSError:
         pass
 

@@ -1432,6 +1432,17 @@ class MainWindow(QMainWindow):
     def after_apply(self, message):
         QMessageBox.information(self, APP_NAME, message)
         self.rescan()
+        self.jellyfin_autoscan()
+
+    def jellyfin_autoscan(self):
+        """Ask Jellyfin to scan the music library (if set up in Settings → Jellyfin), in the background."""
+        import threading
+        from . import jellyfin
+        if not jellyfin.configured() or not self.lib:
+            return
+        root = self.lib.root
+        threading.Thread(target=lambda: jellyfin.autoscan_music(root), daemon=True).start()
+        self.statusBar().showMessage("Asked Jellyfin to scan your music.", 6000)
 
 
 def _dark_palette(app: QApplication):
