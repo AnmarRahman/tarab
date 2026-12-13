@@ -1202,6 +1202,9 @@ class MainWindow(QMainWindow):
         self.update_btn.clicked.connect(lambda: self.install_update(self._release))
         self._upd = _UpdateRelay(self)
         self._upd.result.connect(self._update_result)
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(1500, lambda: self.phone.start_with_app() and
+                          self.statusBar().showMessage("Started the Discord bot.", 6000))
         from . import updater
         updater.cleanup_old()
         if updater.is_frozen():

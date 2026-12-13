@@ -31,6 +31,7 @@ DEFAULTS = {
     "ytdlp_path": "",        # optional: full path of yt-dlp.exe
     "jellyfin_url": "http://localhost:8096",   # the Jellyfin server (localhost when Tarab runs on it)
     "jellyfin_autoscan": True,                 # ask Jellyfin to scan the music library after each change
+    "bot_with_app": True,                      # start the Discord bot whenever the Tarab app opens
 }
 
 

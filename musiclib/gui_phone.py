@@ -134,6 +134,10 @@ class PhoneTab(QWidget):
         self.stop_btn = QPushButton("Stop"); self.stop_btn.clicked.connect(self._stop); row.addWidget(self.stop_btn)
         b = QPushButton("Restart"); b.clicked.connect(self._restart); row.addWidget(b)
         v.addLayout(row)
+        self.with_app = QCheckBox("Start the bot when Tarab opens")
+        self.with_app.setChecked(bool(botconfig.load().get("bot_with_app", True)))
+        self.with_app.toggled.connect(lambda on: botconfig.update(bot_with_app=bool(on)))
+        v.addWidget(self.with_app)
         self.autostart = QCheckBox("Start the bot when Windows starts (adds a shortcut to your Startup folder)")
         self.autostart.toggled.connect(self._autostart)
         v.addWidget(self.autostart)
@@ -264,6 +268,13 @@ class PhoneTab(QWidget):
         if not botconfig.has_token():
             return "Save the bot token first (step 3)."
         return None
+
+    def start_with_app(self) -> bool:
+        """Called when the app opens: start the bot if that's switched on, it's set up, and it isn't running."""
+        if not botconfig.load().get("bot_with_app", True) or self._ready() or bot_pid():
+            return False
+        self._start()
+        return True
 
     def _start(self):
         why = self._ready()
