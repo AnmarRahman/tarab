@@ -14,6 +14,8 @@ import tempfile
 import urllib.request
 import zipfile
 from dataclasses import dataclass
+
+from . import net
 from typing import Callable
 
 UA = {"User-Agent": "Tarab-tools"}
@@ -67,14 +69,14 @@ def expected_hash(sums_text: str, asset: str) -> str:
 
 
 def _get(url: str, timeout: float = 60) -> bytes:
-    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
+    with net.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
         return r.read()
 
 
 def _download(url: str, dst: str, say: Callable[[str], None], label: str) -> str:
     h = hashlib.sha256()
     req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=120) as r, open(dst, "wb") as f:
+    with net.urlopen(req, timeout=120) as r, open(dst, "wb") as f:
         total = int(r.headers.get("Content-Length") or 0)
         done = 0
         while True:

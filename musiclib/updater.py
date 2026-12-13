@@ -21,7 +21,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Callable
 
-from . import __version__
+from . import __version__, net
 
 REPO = "AnmarRahman/tarab"
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
@@ -57,7 +57,7 @@ def exe_path() -> str:
 
 def _get(url: str, timeout: float = 20) -> bytes:
     req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with net.urlopen(req, timeout=timeout) as r:
         return r.read()
 
 
@@ -107,7 +107,7 @@ def install(r: Release, progress: Callable[[str], None] | None = None) -> str:
         req = urllib.request.Request(r.exe_url, headers=UA)
         h = hashlib.sha256()
         done = 0
-        with urllib.request.urlopen(req, timeout=60) as resp, open(new, "wb") as f:
+        with net.urlopen(req, timeout=60) as resp, open(new, "wb") as f:
             while True:
                 chunk = resp.read(1 << 20)
                 if not chunk:

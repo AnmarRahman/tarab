@@ -385,7 +385,7 @@ class UpdaterTests(unittest.TestCase):
                 class R(io.BytesIO):
                     def __enter__(self): return self
                     def __exit__(self, *a): self.close()
-                return lambda req, timeout=0: R(new_bytes)
+                return lambda req, timeout=0, **kw: R(new_bytes)
 
             with mock.patch.object(updater, "is_frozen", lambda: True), \
                     mock.patch.object(updater, "exe_path", lambda: cur), \
