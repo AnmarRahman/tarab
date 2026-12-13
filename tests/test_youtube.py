@@ -355,7 +355,7 @@ class DiscordCardTests(unittest.TestCase):
         async def go():
             b = MusicBot({"library_root": root, "owner_id": 1, "channel_id": 2}, True)
             b.service = self._svc()
-            b.jellyfin_after_change = lambda: asyncio.sleep(0, result="")
+            b.jellyfin_after_change = lambda playlists=None: asyncio.sleep(0, result="")
             prop = b.service.prepare("https://www.youtube.com/watch?v=AAAAAAAAAAA", None)
             prop.playlist, _ = b.service.find_playlist("Chill")
             v = ProposalView(b, prop)
@@ -498,6 +498,10 @@ class JellyfinTests(unittest.TestCase):
                          "RefreshStatus": "Active" if state["running"] else "Idle",
                          "RefreshProgress": 40.0 if state["running"] else None},
                         {"Name": "TV Shows", "CollectionType": "tvshows", "ItemId": "t1", "Locations": [r"D:\\TV"]}])
+                if self.path.startswith("/Items?IncludeItemTypes=Playlist"):
+                    return self._send(200, {"Items": [
+                        {"Id": "p1", "Name": "ESPAÑOL", "Path": r"C:\\Music\\Playlists\\ESPAÑOL.m3u8"},
+                        {"Id": "p2", "Name": "Chill", "Path": r"C:\\Music\\Playlists\\Chill.m3u8"}]})
                 if self.path.startswith("/ScheduledTasks"):
                     return self._send(200, [{"Key": "RefreshLibrary", "State": "Running" if state["running"] else "Idle",
                                              "CurrentProgressPercentage": 40.0 if state["running"] else None}])
@@ -532,6 +536,10 @@ class JellyfinTests(unittest.TestCase):
             self.assertTrue(st.running); self.assertEqual(st.percent, 40.0)
             jf.scan_all()
             self.assertEqual(calls[-1], "/Library/Refresh")
+            self.assertEqual(jf.refresh_playlists(["español"]), ["ESPAÑOL"])
+            self.assertTrue(calls[-1].startswith("/Items/p1/Refresh?Recursive=false&MetadataRefreshMode=FullRefresh"))
+            self.assertIn("ReplaceAllImages=false", calls[-1])
+            self.assertEqual(sorted(jf.refresh_playlists("all")), ["Chill", "ESPAÑOL"])
         finally:
             srv.shutdown(); srv.server_close()
         with self.assertRaises(jellyfin.JellyfinError):
@@ -619,9 +627,15 @@ class ScanSchedulerTests(unittest.TestCase):
             def scan_all(self):
                 calls.append("all")
 
+            def refresh_playlists(self, names):
+                refreshed.append(names)
+                return list(names) if names != "all" else ["*"]
+
+        refreshed = []
         sched = jellyfin._MusicScanScheduler()
         with mock.patch.object(jellyfin, "Jellyfin", FakeJF), \
-                mock.patch.object(jellyfin, "QUIET_SECONDS", 0.3), mock.patch.object(jellyfin, "POLL_SECONDS", 0.2):
+                mock.patch.object(jellyfin, "QUIET_SECONDS", 0.3), mock.patch.object(jellyfin, "POLL_SECONDS", 0.2), \
+                mock.patch.object(jellyfin, "PLAYLIST_SETTLE_SECONDS", 0.05):
             for _ in range(5):                       # a burst of edits
                 sched.request("root"); _t.sleep(0.05)
             _t.sleep(1.0)
@@ -636,12 +650,13 @@ class ScanSchedulerTests(unittest.TestCase):
             sched.request("root"); sched.flush()      # closing the app: ask now
             self.assertEqual(calls, ["m1", "m1", "m1"])
             started = []
-            sched.on_started = lambda jf, name: started.append(name)
+            sched.on_started = lambda jf, name, pls: started.append((name, pls))
             sched.request("root"); self.assertTrue(sched.cancel())   # /scan replaces a waiting scan
             _t.sleep(0.6)
             self.assertEqual(len(calls), 3)
-            sched.request("root"); _t.sleep(0.8)
-            self.assertEqual(started, ["Music"])      # the bot is told when it starts
+            sched.request("root", ["ESPAÑOL"]); sched.request("root", ["Chill"]); _t.sleep(1.0)
+            self.assertEqual(started, [("Music", ["Chill", "ESPAÑOL"])])   # the bot is told when it starts
+            self.assertEqual(refreshed, [["Chill", "ESPAÑOL"]])            # changed playlists re-read after it
 
     def test_bot_posts_when_automatic_scan_starts_and_ends(self):
         import threading as _th

@@ -473,6 +473,11 @@ def download_from_youtube(main, current_playlist: str | None, has_unsaved: bool)
     _download(main, svc, text, current_playlist)
 
 
+def _playlist_names(plan):
+    from .jellyfin import playlist_names_in
+    return playlist_names_in(plan)
+
+
 def _download(main, svc, text: str, current_playlist: str | None):
 
     def work(progress=None):
@@ -512,6 +517,7 @@ def _download(main, svc, text: str, current_playlist: str | None):
             svc.cancel(prop.id)
             return
         main.run_bg(lambda progress=None: svc.apply(prop.id), moves_files=True,
-                    on_done=lambda res: main.after_apply(f"Done. Undo log entry: {res[0]}"))
+                    on_done=lambda res: main.after_apply(f"Done. Undo log entry: {res[0]}",
+                                                         playlists=_playlist_names(res[1])))
 
     main.run_bg(work, on_done=prepared)

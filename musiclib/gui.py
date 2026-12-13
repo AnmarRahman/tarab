@@ -649,6 +649,11 @@ class ImportDialog(QDialog):
         self.accept()
 
 
+def jellyfin_playlists_in(plan):
+    from .jellyfin import playlist_names_in
+    return playlist_names_in(plan)
+
+
 class _PlaylistHeader(QWidget):
     """Big playlist header: a colour gradient taken from the cover, the cover, 'Playlist', the title, stats."""
 
@@ -1028,10 +1033,12 @@ class PlaylistsTab(QWidget):
         if self.imports or self.removals:
             moved = {norm_path(o.src): o.dst for o in plan.ops if o.kind == "move" and o.category != "quarantine"}
 
+            names = jellyfin_playlists_in(plan)
+
             def done(jid):
                 self.main.show_undo(jid, "Done")
                 self.main.rescan()
-                self.main.jellyfin_autoscan()
+                self.main.jellyfin_autoscan(names)
             self.main.run_bg(ops.apply_plan, plan, moves_files=True, moved=moved, on_done=done)
             return
         try:
@@ -1041,7 +1048,7 @@ class PlaylistsTab(QWidget):
             return
         self._reload_saved()
         self.main.show_undo(jid, what)
-        self.main.jellyfin_autoscan()
+        self.main.jellyfin_autoscan(jellyfin_playlists_in(plan))
 
     def _reload_saved(self):
         """After an instant save: read the saved playlists back from disk (no full rescan needed)."""
@@ -1380,7 +1387,8 @@ class QuarantineTab(QWidget):
         if QMessageBox.question(self, "Undo", msg) == QMessageBox.Yes:
             self.main.run_bg(ops.undo_journal, self.main.lib.root, j["id"], moves_files=True,
                              on_done=lambda probs: self.main.after_apply(
-                                 "Undo finished." + ("\n\nSkipped:\n" + "\n".join(probs[:20]) if probs else "")))
+                                 "Undo finished." + ("\n\nSkipped:\n" + "\n".join(probs[:20]) if probs else ""),
+                                 playlists="all"))
 
 
 # ====================================================================== main window
@@ -1474,7 +1482,7 @@ class MainWindow(QMainWindow):
         self.undo_lbl.hide(); self.undo_btn.hide()
         self.run_bg(ops.undo_journal, self.lib.root, jid, moves_files=True,
                     on_done=lambda probs: (probs and QMessageBox.warning(self, "Undo", "\n".join(probs[:20])),
-                                           self.rescan(), self.jellyfin_autoscan()))
+                                           self.rescan(), self.jellyfin_autoscan("all")))
 
     def playlists_changed(self):
         pls = self.playlists.playlists
@@ -1709,21 +1717,22 @@ class MainWindow(QMainWindow):
         if d.exec() != QDialog.Accepted:
             return
         moved = {norm_path(o.src): o.dst for o in plan.ops if o.kind == "move" and o.category != "quarantine"}
+        names = jellyfin_playlists_in(plan)
         self.run_bg(ops.apply_plan, plan, moves_files=True, moved=moved, on_done=lambda jid: self.after_apply(
-            f"Done. {len(plan.ops)} change(s) applied.\nUndo log entry: {jid}"))
+            f"Done. {len(plan.ops)} change(s) applied.\nUndo log entry: {jid}", playlists=names))
 
-    def after_apply(self, message):
+    def after_apply(self, message, playlists=None):
         QMessageBox.information(self, APP_NAME, message)
         self.rescan()
-        self.jellyfin_autoscan()
+        self.jellyfin_autoscan(playlists)
 
-    def jellyfin_autoscan(self):
+    def jellyfin_autoscan(self, playlists=None):
         """Ask Jellyfin to scan the music library (if set up in Settings → Jellyfin), in the background."""
         from . import jellyfin
         if not jellyfin.configured() or not self.lib:
             return
         root = self.lib.root
-        note = jellyfin.autoscan_music(root)
+        note = jellyfin.autoscan_music(root, playlists)
         if note:
             self.statusBar().showMessage(note, 6000)
 

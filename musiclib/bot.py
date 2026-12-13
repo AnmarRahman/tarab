@@ -175,7 +175,8 @@ class ProposalView(discord.ui.View):
                 bits.append(f"playlist **{p.playlist.name}** updated")
             if dupes:
                 bits.append(f"{dupes} duplicate download(s) set aside (you already had them)")
-            msg = "✅ Done: " + ", ".join(bits) + "." + await self.bot.jellyfin_after_change() + \
+            msg = "✅ Done: " + ", ".join(bits) + "." + \
+                await self.bot.jellyfin_after_change(jellyfin.playlist_names_in(plan)) + \
                   "\nChanged your mind? `/undo`"
             if p.playlist:
                 ref, _ = self.bot.service.find_playlist(p.playlist.name)
@@ -274,7 +275,8 @@ class RemoveView(discord.ui.View):
             self.result = "🗑️ Removed" + (f" from **{r.playlist.name}**" if r.playlist else "") + \
                 (" and from your library (the file is in quarantine)" if r.from_library else "") + "."
             msg = "🗑️ Done." + (" The file is in the quarantine folder." if self.rem.from_library else "") + \
-                  await self.bot.jellyfin_after_change() + "\nChanged your mind? `/undo`"
+                  await self.bot.jellyfin_after_change(jellyfin.playlist_names_in(plan)) + \
+                  "\nChanged your mind? `/undo`"
         await interaction.edit_original_response(content=msg, embed=self.embed(), view=None)
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, emoji="✖️")
@@ -379,7 +381,7 @@ class UndoView(discord.ui.View):
             await interaction.edit_original_response(
                 content="Undone, except:\n" + "\n".join(f"• {p}" for p in problems[:10])[:1800])
         else:
-            note = await self.bot.jellyfin_after_change()
+            note = await self.bot.jellyfin_after_change("all")
             await interaction.edit_original_response(content=f"↩️ Undone: {self.batch.get('title', '')}{note}")
 
     @discord.ui.button(label="Keep it", style=discord.ButtonStyle.secondary)
@@ -421,7 +423,7 @@ class MusicBot(discord.Client):
         await self.tree.sync(guild=guild)
 
     # -------------------------------------------------------------- jellyfin
-    async def follow_scan(self, jf, status, what):
+    async def follow_scan(self, jf, status, what, playlists: str = ""):
         """Edit the status message with the scan's progress until Jellyfin is done (max 1 hour)."""
         seen_running, last = False, ""
         await asyncio.sleep(3)
@@ -441,28 +443,39 @@ class MusicBot(discord.Client):
                     except discord.HTTPException:
                         pass
             elif seen_running or i > 2:
-                await status.edit(content=f"✅ Jellyfin finished scanning {what}. New and changed songs are in "
-                                          "Finamp now (pull down to refresh).")
+                if playlists:
+                    await status.edit(content=f"✅ Jellyfin finished scanning {what}. Updating playlist(s) "
+                                              f"{playlists} in Jellyfin…")
+                    await asyncio.sleep(jellyfin.PLAYLIST_SETTLE_SECONDS * 2 + 5)
+                await status.edit(content=f"✅ Jellyfin finished scanning {what}" +
+                                  (f" and updated playlist(s) {playlists}" if playlists else "") +
+                                  ". New and changed songs are in Finamp now (pull down to refresh).")
                 return
             await asyncio.sleep(5)
         await status.edit(content=f"🔄 Jellyfin is still scanning {what}; check its dashboard for progress.")
 
-    def _auto_scan_started(self, jf, name: str):
+    def _auto_scan_started(self, jf, name: str, playlists=None):
         """Called from the scheduler's thread when the automatic music scan starts: tell the channel."""
+        if playlists == "all":
+            pl_text = "**all playlists**"
+        else:
+            pl_text = ", ".join(f"**{p}**" for p in (playlists or [])[:6]) + ("…" if len(playlists or []) > 6 else "")
+
         async def post():
             ch = self.get_channel(self.cfg.get("channel_id") or 0)
             if ch is None:
                 return
             status = await ch.send(f"🔄 Jellyfin started scanning **{name}** for your new music…")
-            await self.follow_scan(jf, status, f"**{name}**")
+            await self.follow_scan(jf, status, f"**{name}**", pl_text)
         try:
             asyncio.run_coroutine_threadsafe(post(), self._scan_loop)
         except (RuntimeError, AttributeError):
             pass
 
-    async def jellyfin_after_change(self) -> str:
-        """Ask Jellyfin to scan the music library after a change (if set up); returns a note."""
-        note = await asyncio.to_thread(jellyfin.autoscan_music, self.service.root)
+    async def jellyfin_after_change(self, playlists=None) -> str:
+        """Ask Jellyfin to scan the music library after a change (if set up); returns a note.
+        playlists: names of playlists that changed (re-read in Jellyfin after the scan), or "all"."""
+        note = await asyncio.to_thread(jellyfin.autoscan_music, self.service.root, playlists)
         if note:
             return "\n🔄 Jellyfin will scan your music about a minute after your last change; I'll post here when " \
                    "it starts and when it's done."

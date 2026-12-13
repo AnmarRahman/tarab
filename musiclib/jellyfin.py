@@ -124,6 +124,27 @@ class Jellyfin:
                         return l
         return next((l for l in libs if l.kind == "music"), None)
 
+    def playlists(self) -> list[tuple[str, str, str]]:
+        """[(id, name, path)] of every playlist Jellyfin knows."""
+        d = self._call("GET", "/Items?IncludeItemTypes=Playlist&Recursive=true&Fields=Path") or {}
+        return [(i.get("Id", ""), i.get("Name", ""), i.get("Path") or "") for i in d.get("Items") or []]
+
+    def refresh_playlist(self, item_id: str) -> None:
+        """Re-read one playlist file, so songs added to it are linked (Jellyfin otherwise keeps its old copy)."""
+        self._call("POST", f"/Items/{item_id}/Refresh?Recursive=false&MetadataRefreshMode=FullRefresh"
+                           "&ImageRefreshMode=Default&ReplaceAllMetadata=true&ReplaceAllImages=false")
+
+    def refresh_playlists(self, names) -> list[str]:
+        """Re-read the playlists with these names (or all of them for names == "all"). Returns the names done."""
+        want = None if names == "all" else {n.casefold() for n in names}
+        done = []
+        for pid, name, path in self.playlists():
+            stem = os.path.splitext(os.path.basename(path.replace("\\", "/")))[0] if path else name
+            if want is None or name.casefold() in want or stem.casefold() in want:
+                self.refresh_playlist(pid)
+                done.append(name)
+        return done
+
     # ------------------------------------------------------------------ scanning
     def scan_all(self) -> None:
         """Same as 'Scan All Libraries' in the Jellyfin dashboard."""
@@ -137,6 +158,7 @@ class Jellyfin:
 
 QUIET_SECONDS = 60          # wait this long after the last change before asking for a scan
 POLL_SECONDS = 20           # while Jellyfin is busy scanning, check again this often
+PLAYLIST_SETTLE_SECONDS = 10  # pause before/after the scan before re-reading changed playlists
 MAX_WAIT_SECONDS = 45 * 60  # give up waiting for a running scan after this long, and ask anyway
 
 log = logging.getLogger("tarab.jellyfin")
@@ -155,17 +177,24 @@ class _MusicScanScheduler:
         self._root: str | None = None
         self._thread: threading.Thread | None = None
         self.last_note = ""
-        self.on_started = None      # callable(jf, library_name) run (in the scan thread) when a scan starts
+        self.on_started = None      # callable(jf, library_name, playlist_names) run when a scan starts
+        self._playlists: set[str] = set()
+        self._all_playlists = False
 
     @property
     def pending(self) -> bool:
         with self._lock:
             return self._due is not None
 
-    def request(self, music_root: str | None) -> None:
+    def request(self, music_root: str | None, playlists=None) -> None:
+        """playlists: names of playlists that changed ("all" when unknown, e.g. after an undo)."""
         with self._lock:
             self._due = time.monotonic() + QUIET_SECONDS
             self._root = music_root
+            if playlists == "all":
+                self._all_playlists = True
+            elif playlists:
+                self._playlists.update(playlists)
             if self._thread and self._thread.is_alive():
                 return
             self._thread = threading.Thread(target=self._run, name="jellyfin-music-scan", daemon=True)
@@ -213,12 +242,17 @@ class _MusicScanScheduler:
                     jf.scan_all()
                     self.last_note = "asked Jellyfin to scan all libraries (no music library found)"
                 log.info(self.last_note)
+                with self._lock:
+                    pls = "all" if self._all_playlists else sorted(self._playlists)
+                    self._playlists, self._all_playlists = set(), False
                 cb = self.on_started
                 if cb:
                     try:
-                        cb(jf, lib.name if lib else "all libraries")
+                        cb(jf, lib.name if lib else "all libraries", pls)
                     except Exception:
                         log.exception("scan-started callback failed")
+                if pls:
+                    self._refresh_playlists_after_scan(jf, pls)
             except JellyfinError as e:
                 log.warning("couldn't ask Jellyfin to scan: %s", e)
                 with self._lock:
@@ -231,14 +265,39 @@ class _MusicScanScheduler:
                     return
 
 
+    def _refresh_playlists_after_scan(self, jf, pls) -> None:
+        """Wait until the scan has registered the new songs, then re-read the changed playlists, so their
+        new lines link to those songs (re-read during the scan itself, they could still be missing)."""
+        time.sleep(PLAYLIST_SETTLE_SECONDS)
+        waited = 0.0
+        try:
+            while jf.state().running and waited < MAX_WAIT_SECONDS:
+                time.sleep(POLL_SECONDS)
+                waited += POLL_SECONDS
+            time.sleep(PLAYLIST_SETTLE_SECONDS)
+            done = jf.refresh_playlists(pls)
+            log.info("re-read playlists after the scan: %s", ", ".join(done) or "(none matched)")
+        except JellyfinError as e:
+            log.warning("couldn't re-read playlists: %s", e)
+
+
 SCHEDULER = _MusicScanScheduler()
 
 
-def autoscan_music(music_root: str | None = None) -> str:
+def playlist_names_in(plan) -> list[str]:
+    """Names of the playlist files a plan writes (they need re-reading in Jellyfin after the scan)."""
+    out = []
+    for o in getattr(plan, "ops", []):
+        if o.kind == "write" and o.category == "playlist":
+            out.append(os.path.splitext(os.path.basename(o.dst))[0])
+    return out
+
+
+def autoscan_music(music_root: str | None = None, playlists=None) -> str:
     """After Tarab changed the music folder: schedule one Jellyfin music scan (see _MusicScanScheduler).
     Returns a short note for the user (empty when auto-scan is off or not set up). Never raises."""
     cfg = botconfig.load()
     if not cfg.get("jellyfin_autoscan", True) or not configured():
         return ""
-    SCHEDULER.request(music_root)
+    SCHEDULER.request(music_root, playlists)
     return "Jellyfin will scan your music about a minute after your last change."
