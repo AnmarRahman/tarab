@@ -26,13 +26,13 @@ Every step shows a preview before anything moves. The bot also works on your cur
 ## 3. Install the download tools
 
 1. Open the **Phone (Discord)** tab.
-2. Under step 1, click **Install missing tools…**. A PowerShell window opens and installs three
-   free programs with winget, Windows' own package manager:
+2. Under step 1, click **Install missing tools…** and answer Yes. Tarab downloads three free
+   programs from their official GitHub pages (about 250 MB in all), checks each against its
+   published checksum, and keeps them in `%LOCALAPPDATA%\Tarab\tools\`. No admin rights needed.
    - **yt-dlp** downloads from YouTube.
    - **ffmpeg** converts the audio to .m4a and adds the cover.
    - **Deno** is needed by yt-dlp for YouTube.
-3. If winget asks you to accept its terms, type `Y`.
-4. When it says Done, close the window and click **Check again**. All three lines should show ✔.
+3. When it's done, all three lines show ✔.
 
 ## 4. Create the music bot in Discord
 
@@ -72,7 +72,11 @@ In `#music`:
   until you press **Add**.
 - `/add link:… playlist:…` does the same thing, and offers your playlist names as you type.
 - Typing a playlist name that doesn't exist creates that playlist when you press Add.
-- Links to playlists and albums work too: up to 100 songs, and songs you already have are skipped.
+- **Links to YouTube playlists and albums** work too (up to 500 songs; songs you already have are
+  not downloaded again). Everything is downloaded first; then the bot asks where the songs go: pick
+  an existing playlist from the menu, press **➕ New playlist** (it suggests the YouTube playlist's
+  name), or leave it as library only. Then press **Add**.
+- `/newplaylist name:…` creates an empty playlist.
 
 What happens to the song:
 

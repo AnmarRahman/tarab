@@ -271,6 +271,92 @@ class RemoveTests(unittest.TestCase):
         self.assertTrue(plan.warnings)
 
 
+class TidyAndMergeTests(unittest.TestCase):
+    """Second consolidation: stray .m3u files in old folders, and folders whose playlist already exists."""
+    setUp = ServiceTests.setUp
+    tearDown = ServiceTests.tearDown
+
+    def _consolidate(self):
+        lib = scan(self.root)
+        gs = find_duplicates(lib.tracks)
+        for g in gs:
+            g.keep = g.suggested
+        plan = build_consolidation_plan(lib, gs, ConsolidateOptions())
+        self.assertEqual(plan.validate(), [])
+        return plan, ops.apply_plan(plan)
+
+    def _entries(self, path):
+        return [os.path.normcase(e.path) for e in read_playlist(path).entries]
+
+    def test_stray_playlist_folder_is_tidied_and_undoable(self):
+        lib = scan(self.root)
+        songs = sorted(t.path for t in lib.tracks.values())[:4]
+        folder = os.path.join(self.root, "MUSIC PLAYLISTS FULL", "عربي Arabi")
+        os.makedirs(folder)
+        with open(os.path.join(folder, "Arabi.m3u"), "w", encoding="utf-8") as f:
+            f.write("#EXTM3U\n" + "".join(os.path.relpath(p, folder) + "\n" for p in songs))
+        before = snapshot(self.root)
+        plan, jid = self._consolidate()
+        target = os.path.join(self.root, "Playlists", "Arabi.m3u8")
+        self.assertEqual(self._entries(target), [os.path.normcase(p) for p in songs])
+        self.assertFalse(os.path.exists(folder))                    # empty folder removed
+        self.assertTrue(any(o.kind == "rmdir" and o.dst == folder for o in plan.ops))
+        self.assertEqual(ops.undo_journal(self.root, jid), [])
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_existing_playlist_is_merged_not_replaced(self):
+        lib = scan(self.root)
+        chill = next(p for p in lib.playlist_files if p.name == "Chill")
+        old = self._entries(chill.path)
+        self.assertTrue(old)
+        # a folder called Chill reappears with one song (a copy of a song from another playlist)
+        folder = os.path.join(self.root, "MUSIC PLAYLISTS FULL", "Chill")
+        os.makedirs(folder, exist_ok=True)
+        shutil.copy2(OPEN_ROAD, os.path.join(folder, "new song.m4a"))
+        # and a stray Chill.m3u somewhere else that lists one song already in Chill
+        other = os.path.join(self.root, "MUSIC PLAYLISTS FULL", "Old lists")
+        os.makedirs(other)
+        with open(os.path.join(other, "Chill.m3u"), "w", encoding="utf-8") as f:
+            f.write(os.path.relpath(read_playlist(chill.path).entries[0].path, other) + "\n")
+        plan, jid = self._consolidate()
+        new = self._entries(chill.path)
+        self.assertEqual(new[:len(old)], old)                       # nothing lost, order kept
+        self.assertEqual(len(new), len(set(new)))                   # no song twice
+        self.assertGreaterEqual(len(new), len(old))
+        self.assertFalse(os.path.exists(folder))
+        self.assertFalse(os.path.exists(other))
+        self.assertEqual(ops.undo_journal(self.root, jid), [])
+
+
+class PlaylistCreationTests(unittest.TestCase):
+    setUp = ServiceTests.setUp
+    tearDown = ServiceTests.tearDown
+    _probe = ServiceTests._probe
+    _download = ServiceTests._download
+    _svc = ServiceTests._svc
+
+    def test_create_playlist_and_playlist_link_into_new_playlist(self):
+        svc = self._svc()
+        jid, ref = svc.create_playlist("Road Songs")
+        self.assertTrue(os.path.exists(ref.path))
+        self.assertEqual(read_playlist(ref.path).entries, [])
+        with self.assertRaises(dl.DownloadError):
+            svc.create_playlist("road songs")                       # same name, any case
+        # a YouTube playlist, downloaded first; the playlist is chosen afterwards
+        self.fake_videos = {"AAAAAAAAAAA": {"title": "First Song", "artist": "Band A"},
+                            "BBBBBBBBBBB": {"title": "Second Song", "artist": "Band B"}}
+        prop = svc.prepare("https://www.youtube.com/playlist?list=PLabc", None)
+        self.assertEqual(svc.suggested_playlist_name(prop), "My playlist")
+        prop.playlist = svc.new_playlist_ref(svc.suggested_playlist_name(prop))
+        jid2, plan = svc.apply(prop.id)
+        target = os.path.join(self.root, "Playlists", "My playlist.m3u8")
+        self.assertEqual(len(read_playlist(target).entries), 2)
+        self.assertEqual(svc.undo(jid2), [])
+        self.assertFalse(os.path.exists(target))
+        self.assertEqual(svc.undo(jid), [])
+        self.assertFalse(os.path.exists(ref.path))
+
+
 class UpdaterTests(unittest.TestCase):
     def test_versions(self):
         from musiclib import updater
@@ -319,6 +405,17 @@ class UpdaterTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class ToolSetupTests(unittest.TestCase):
+    def test_checksum_files(self):
+        from musiclib import toolsetup
+        h = "a" * 64
+        self.assertEqual(toolsetup.expected_hash(f"{'b' * 64}  yt-dlp_linux\n{h}  yt-dlp.exe\n", "yt-dlp.exe"), h)
+        self.assertEqual(toolsetup.expected_hash(f"Algorithm : SHA256\nHash      : {h.upper()}\nPath : x.zip",
+                                                 "deno.zip"), h)
+        with self.assertRaises(toolsetup.ToolInstallError):
+            toolsetup.expected_hash("nothing here", "x.exe")
+
+
 class BotWiringTests(unittest.TestCase):
     def test_token_roundtrip_and_commands(self):
         tmp = tempfile.mkdtemp(prefix="musiclib-cfg-")
@@ -343,7 +440,7 @@ class BotWiringTests(unittest.TestCase):
                     await b.close()
                     return names, why
                 names, why = asyncio.run(build())
-                self.assertEqual(names, ["add", "link", "playlists", "remove", "show", "status", "undo", "update"])
+                self.assertEqual(names, ["add", "link", "newplaylist", "playlists", "remove", "show", "status", "undo", "update"])
                 self.assertIn("owner", why[0])
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

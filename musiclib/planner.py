@@ -22,6 +22,7 @@ class ConsolidateOptions:
     retire_old_m3u: bool = True                # quarantine the old .m3u that described a converted folder
     remove_empty_folders: bool = True
     copy_folder_cover: bool = True             # cover.jpg/folder.jpg in a playlist folder -> playlist poster
+    tidy_stray_playlists: bool = True          # move playlist files found outside Playlists\ into it
 
 
 def library_relpath(t: Track) -> str:
@@ -115,65 +116,116 @@ def build_consolidation_plan(lib: Library, groups: list[DupGroup], opt: Consolid
             path = canonical[norm_path(path)]
         return final.get(k, path)
 
-    # 3. playlists for the converted folders
-    pl_taken: set[str] = set()
+    # 3-4. playlist files. Every playlist ends up as Playlists\<name>.m3u8. A playlist that is already
+    # there is never replaced: new songs are added to it (and its old version is kept in quarantine).
+    outputs: dict[str, dict] = {}
     retired: set[str] = set()
+    stray_folders: set[str] = set()
+
+    def out_for(target: str) -> dict:
+        k = norm_path(target)
+        if k not in outputs:
+            o = {"path": target, "items": [], "keys": set(), "existed": os.path.lexists(long_path(target)),
+                 "added": 0, "sources": []}
+            outputs[k] = o
+            if o["existed"]:
+                try:
+                    for e in read_playlist(target).entries:
+                        t = lib.track(e.path)
+                        _add(o, where(e.path), e.duration or (t.duration if t else 0),
+                             e.title or _entry_title(t, e.path), count=False)
+                except OSError as e:
+                    plan.warnings.append(f"Couldn't read {target}: {e}")
+        return outputs[k]
+
+    def _add(o: dict, path: str, dur: float, title: str, count: bool = True):
+        fk = norm_path(path)
+        if fk in o["keys"]:
+            return
+        o["keys"].add(fk)
+        o["items"].append((path, dur, title))
+        if count:
+            o["added"] += 1
+
+    # 3. the converted folders
     for fp in selected:
         target = os.path.join(pl_dir, safe_name(fp.name, 100, "Playlist") + ".m3u8")
-        if norm_path(target) in pl_taken:
-            target = _unique(target, pl_taken)
-        if os.path.lexists(long_path(target)):
-            plan.quarantine(target, note="older version of this playlist")
-            for c in cover_files_for(target):
-                plan.quarantine(c, note="older playlist cover")
-        pl_taken.add(norm_path(target))
-        items = []
+        o = out_for(target)
+        o["sources"].append(f"folder '{fp.name}'")
         for p in folder_playlist_order(lib, fp):
             t = lib.track(where(p)) or lib.track(p)
-            items.append((where(p), t.duration if t else 0, _entry_title(t, p)))
-        plan.write(target, render_playlist(target, items), "playlist",
-                   note=f"{len(items)} songs from folder '{fp.name}'")
+            _add(o, where(p), t.duration if t else 0, _entry_title(t, p))
         if opt.copy_folder_cover:
             img = _folder_cover(fp.folder)
-            if img and os.path.getsize(long_path(img)) > 0:
+            if img and os.path.getsize(long_path(img)) > 0 and not cover_files_for(target):
                 poster = poster_path_for(target, os.path.splitext(img)[1].lower())
-                if not os.path.lexists(long_path(poster)):
+                if not os.path.lexists(long_path(poster)) and not any(
+                        norm_path(x.dst) == norm_path(poster) for x in plan.ops):
                     plan.move(img, poster, "cover", note=f"cover image found in folder '{fp.name}'")
         if opt.retire_old_m3u and fp.m3u and norm_path(fp.m3u) != norm_path(target):
             retired.add(norm_path(fp.m3u))
             plan.quarantine(fp.m3u, note=f"replaced by {os.path.relpath(target, root)}")
+            m3u_dir = os.path.dirname(fp.m3u)
+            if norm_path(m3u_dir) not in (norm_path(root), norm_path(pl_dir)):
+                stray_folders.add(m3u_dir)
 
-    # 4. other playlist files that point at moved/removed songs: rewrite them in place
+    # 4. the other playlist files: those outside Playlists\ are moved in (merged with a playlist of the
+    #    same name); those inside that point at moved/removed songs are rewritten
     changed = set(canonical) | set(final)
     for pf in lib.playlist_files:
         k = norm_path(pf.path)
-        if k in retired or k in pl_taken:
+        if k in retired or k in outputs:
             continue
-        if not any(norm_path(e.path) in changed for e in pf.entries):
+        outside = norm_path(os.path.dirname(pf.path)) != norm_path(pl_dir)
+        if outside and opt.tidy_stray_playlists:
+            target = os.path.join(pl_dir, safe_name(pf.name, 100, "Playlist") + ".m3u8")
+            note = f"moved into {os.path.relpath(target, root)}"
+            if os.path.dirname(pf.path) != root:
+                stray_folders.add(os.path.dirname(pf.path))
+        elif any(norm_path(e.path) in changed for e in pf.entries):
+            target = os.path.splitext(pf.path)[0] + ".m3u8"
+            note = "backup before rewriting with new song locations"
+        else:
             continue
-        items = []
+        o = out_for(target)
+        o["sources"].append(f"playlist file {os.path.relpath(pf.path, root)}")
         for e in pf.entries:
             t = lib.track(e.path)
-            items.append((where(e.path), e.duration or (t.duration if t else 0), e.title or _entry_title(t, e.path)))
-        plan.quarantine(pf.path, note="backup before rewriting with new song locations")
-        out = os.path.splitext(pf.path)[0] + ".m3u8" if pf.path.lower().endswith(".m3u") else pf.path
-        if norm_path(out) != k and (os.path.lexists(long_path(out)) or norm_path(out) in pl_taken):
-            out = pf.path  # keep the old name rather than overwrite
-        pl_taken.add(norm_path(out))
-        plan.write(out, render_playlist(out, items), "playlist", note="updated song locations")
+            _add(o, where(e.path), e.duration or (t.duration if t else 0), e.title or _entry_title(t, e.path))
+        if norm_path(target) != k:
+            plan.quarantine(pf.path, note=note)
+            for c in cover_files_for(pf.path):
+                poster = poster_path_for(target, os.path.splitext(c)[1].lower())
+                if not cover_files_for(target) and not os.path.lexists(long_path(poster)) and not any(
+                        norm_path(x.dst) == norm_path(poster) for x in plan.ops):
+                    plan.move(c, poster, "cover", note="playlist cover follows its playlist")
+                else:
+                    plan.quarantine(c, note="cover of a merged playlist")
+
+    for o in outputs.values():
+        target = o["path"]
+        if o["existed"]:
+            plan.quarantine(target, note="previous version (backup)")
+        src = ", ".join(o["sources"])
+        if o["existed"]:
+            note = f"existing playlist kept, {o['added']} song(s) added from {src}; {len(o['items'])} songs"
+        else:
+            note = f"{len(o['items'])} songs from {src}"
+        plan.write(target, render_playlist(target, o["items"]), "playlist", note=note)
 
     # 5. empty folders left behind
-    if opt.move_to_library and opt.remove_empty_folders:
+    if opt.remove_empty_folders:
         leaving = {norm_path(o.src) for o in plan.ops if o.kind == "move"}
         writing = {norm_path(o.dst) for o in plan.ops if o.kind == "write"}
-        candidates = sorted({fp.folder for fp in selected}, key=lambda d: -len(d))
+        candidates = sorted({fp.folder for fp in selected} | stray_folders, key=lambda d: -len(d))
         parents = set()
         for d in candidates:
             parents.add(os.path.dirname(d))
         emptied: set[str] = set()
         for d in sorted(set(candidates) | parents, key=lambda d: -len(d)):
             nd = norm_path(d)
-            if nd == norm_path(root) or not nd.startswith(norm_path(root)) or not os.path.isdir(d):
+            if nd == norm_path(root) or not nd.startswith(norm_path(root)) or not os.path.isdir(d) \
+                    or nd == norm_path(pl_dir) or nd == norm_path(lib_dir):
                 continue
             remaining = []
             for e in os.scandir(long_path(d)):

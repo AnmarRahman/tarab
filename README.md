@@ -194,8 +194,10 @@ This is recommended because the files can still be recovered from the Recycle Bi
 
 ## Downloading from YouTube, and the Discord bot (phone control)
 
-- **On the PC:** in the Playlists tab, click **Download from YouTube…**, paste a YouTube or YouTube
-  Music link, and pick the playlist.
+- **On the PC:** in the Playlists tab, click **Download from YouTube…** and paste a YouTube or YouTube
+  Music link (a song, an album or a whole playlist). After the download, choose where the songs go:
+  a new playlist (named after the YouTube playlist by default), an existing one, or just the library.
+  **New playlist…** in the same tab makes an empty playlist.
 - **From your phone:** paste the link into a Discord channel. The bot replies with what will happen,
   a playlist menu, and **Add** / **Cancel** buttons.
 
@@ -210,7 +212,7 @@ they are never downloaded twice.
 
 The bot runs on the PC that holds the music (`Tarab.exe --bot`, started at sign-in) and
 only obeys one user in one channel. Setup, step by step, is in **[SETUP-SERVER.md](SETUP-SERVER.md)**.
-It needs three free tools, which the app installs with winget: yt-dlp, ffmpeg and Deno.
+It needs three free tools, which the app downloads itself from their official GitHub pages (checksum-checked): yt-dlp, ffmpeg and Deno.
 
 ## Removing songs
 

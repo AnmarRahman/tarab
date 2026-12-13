@@ -241,6 +241,37 @@ class MusicService:
             lines.append(f"⚠️ Only the first {dl.MAX_PLAYLIST_ITEMS} videos of that playlist were taken.")
         return lines
 
+    def suggested_playlist_name(self, prop: Proposal) -> str:
+        """For a YouTube playlist or album: its title, as the name of a new playlist."""
+        if prop.link.kind != "playlist":
+            return ""
+        name = (prop.title or "").strip()
+        for junk in ("Album - ", "Playlist - "):
+            if name.startswith(junk):
+                name = name[len(junk):]
+        return safe_name(name, 100, "") if name else ""
+
+    def create_playlist(self, name: str) -> tuple[str, PlaylistRef]:
+        """Create an empty playlist (one undoable batch). Returns (journal id, ref)."""
+        name = (name or "").strip()
+        if not name:
+            raise dl.DownloadError("Give the playlist a name.")
+        with self._lock:
+            existing = [p for p in self.playlists(fresh=True) if p.name.casefold() == name.casefold()]
+            if existing:
+                raise dl.DownloadError(f"You already have a playlist called “{existing[0].name}”.")
+            pl = EditablePlaylist(name=safe_name(name, 100, "Playlist"), path=None,
+                                  original_name=safe_name(name, 100, "Playlist"))
+            plan = plan_playlist_changes(self.root, [pl], self.playlists_dir)
+            if plan.warnings or not plan.ops:
+                raise dl.DownloadError(" ".join(plan.warnings) or "Couldn't create that playlist.")
+            plan.title = f"{'Discord' if self.who == 'discord' else 'App'}: new playlist {pl.name}"
+            plan.source = self.who
+            jid = apply_plan(plan)
+            self.rescan()
+            ref, _ = self.find_playlist(pl.name)
+            return jid, ref or PlaylistRef(pl.name, None, 0)
+
     def playlist_effect(self, prop: Proposal) -> str:
         if not prop.playlist:
             return "No playlist chosen: the songs only go into the library."

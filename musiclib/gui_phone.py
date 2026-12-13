@@ -11,15 +11,15 @@ from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
-    QMessageBox, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
+    QMessageBox, QPlainTextEdit, QPushButton, QRadioButton, QVBoxLayout, QWidget,
 )
 
 from . import botconfig
 from . import downloader as dl
+from . import toolsetup
 from .ops import _pid_alive
 from .service import MusicService
 
-WINGET_IDS = {"yt-dlp": "yt-dlp.yt-dlp", "ffmpeg": "Gyan.FFmpeg", "deno": "DenoLand.Deno"}
 # View Channels, Send Messages, Embed Links, Read Message History
 INVITE_PERMISSIONS = 1024 + 2048 + 16384 + 65536
 STARTUP_LNK = "Tarab - Discord bot.lnk"
@@ -74,7 +74,7 @@ class PhoneTab(QWidget):
         lay.addWidget(intro)
 
         # 1. tools
-        g = QGroupBox("1. Download tools (free, installed with Windows' winget)")
+        g = QGroupBox("1. Download tools (free, from their official GitHub pages)")
         v = QVBoxLayout(g)
         self.tools_lbl = QLabel(); self.tools_lbl.setTextFormat(Qt.RichText); v.addWidget(self.tools_lbl)
         row = QHBoxLayout()
@@ -187,25 +187,25 @@ class PhoneTab(QWidget):
 
     # ---------------------------------------------------------------- actions
     def _install(self):
-        t = self._tools
-        ids = []
-        if not t.ytdlp:
-            ids.append(WINGET_IDS["yt-dlp"])
-        if not t.ffmpeg:
-            ids.append(WINGET_IDS["ffmpeg"])
-        if not t.js_path:
-            ids.append(WINGET_IDS["deno"])
-        if not ids:
+        missing = self._tools.missing()
+        if not missing:
             return
         if QMessageBox.question(self, "Install tools",
-                                "Install these free programs with winget (Windows' own package manager)?\n\n"
-                                + "\n".join(ids) +
-                                "\n\nA PowerShell window opens; winget may ask you to accept its terms there.") \
+                                "Download these free programs from their official GitHub pages?\n\n"
+                                + "\n".join(missing) +
+                                "\n\nEach download is checked against its published checksum and saved in "
+                                f"{toolsetup.tools_dir()}. No admin rights needed. ffmpeg is about 200 MB.") \
                 != QMessageBox.Yes:
             return
-        cmd = "; ".join(f"winget install --id {i} -e" for i in ids) + \
-              "; Write-Host ''; Write-Host 'Done. Close this window and press Check again in the app.'"
-        _ps(cmd + "; Read-Host 'Press Enter to close'", new_console=True, wait=False)
+        tools = self._tools
+
+        def work(progress=None):
+            return toolsetup.install_missing(tools, (lambda m: progress(0, 0, m)) if progress else None)
+
+        def done(lines):
+            self.refresh_tools()
+            QMessageBox.information(self, "Install tools", "\n".join(lines) or "Nothing to install.")
+        self.main.run_bg(work, on_done=done)
 
     def _update_ytdlp(self):
         t = dl.find_tools(botconfig.load().get("ytdlp_path") or None)
@@ -305,26 +305,20 @@ class PhoneTab(QWidget):
 
 # ====================================================================== download dialog (desktop)
 class YouTubeDialog(QDialog):
-    """Paste a link, choose the playlist; downloads, shows what will happen, then the normal preview."""
+    """Step 1: paste a link. The playlist is chosen after the download (WhereDialog)."""
 
-    def __init__(self, main, playlist_names: list[str], current: str | None):
+    def __init__(self, main):
         super().__init__(main)
         self.setWindowTitle("Download from YouTube")
-        self.resize(640, 200)
+        self.resize(640, 160)
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel("YouTube or YouTube Music link (a song, an album or a playlist):"))
+        lay.addWidget(QLabel("YouTube or YouTube Music link: a song, an album or a whole playlist:"))
         self.link = QLineEdit(); lay.addWidget(self.link)
         cb = QGuiApplication.clipboard().text()
         if dl.parse_link(cb):
             self.link.setText(cb.strip())
-        lay.addWidget(QLabel("Add to playlist:"))
-        self.pl = QComboBox(); self.pl.setEditable(True)
-        self.pl.addItem("(library only, no playlist)")
-        self.pl.addItems(playlist_names)
-        if current and current in playlist_names:
-            self.pl.setCurrentText(current)
-        lay.addWidget(self.pl)
-        note = QLabel("The song is downloaded first and checked against your library; nothing is added "
+        note = QLabel(f"Everything is downloaded first (playlists: up to {dl.MAX_PLAYLIST_ITEMS} songs) and "
+                      "checked against your library. Then you choose where the songs go; nothing is added "
                       "until you confirm in the preview.")
         note.setWordWrap(True); note.setStyleSheet("color:#666")
         lay.addWidget(note)
@@ -339,9 +333,59 @@ class YouTubeDialog(QDialog):
             return
         self.accept()
 
-    def playlist_name(self) -> str | None:
-        t = self.pl.currentText().strip()
-        return None if not t or t.startswith("(library only") else t
+
+class WhereDialog(QDialog):
+    """Step 2, after the download: which playlist the songs go into."""
+
+    def __init__(self, main, summary: str, playlist_names: list[str], current: str | None, suggested_new: str):
+        super().__init__(main)
+        self.setWindowTitle("Where should these songs go?")
+        self.resize(720, 520)
+        lay = QVBoxLayout(self)
+        txt = QPlainTextEdit(summary); txt.setReadOnly(True)
+        lay.addWidget(txt, 1)
+        g = QGroupBox("Put them in")
+        gl = QVBoxLayout(g)
+        self.r_new = QRadioButton("A new playlist called:")
+        self.new_name = QLineEdit(suggested_new)
+        self.r_existing = QRadioButton("An existing playlist:")
+        self.existing = QComboBox(); self.existing.addItems(playlist_names)
+        self.r_lib = QRadioButton("No playlist, just the library")
+        for w in (self.r_new, self.new_name, self.r_existing, self.existing, self.r_lib):
+            gl.addWidget(w)
+        self.new_name.textEdited.connect(lambda _: self.r_new.setChecked(True))
+        self.existing.activated.connect(lambda _: self.r_existing.setChecked(True))
+        if current and current in playlist_names:
+            self.existing.setCurrentText(current)
+            self.r_existing.setChecked(True)
+        elif suggested_new:
+            self.r_new.setChecked(True)
+        elif playlist_names:
+            self.r_existing.setChecked(True)
+        else:
+            self.r_new.setChecked(True)
+        if not playlist_names:
+            self.r_existing.setEnabled(False); self.existing.setEnabled(False)
+        lay.addWidget(g)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("Preview…")
+        bb.button(QDialogButtonBox.Cancel).setText("Throw the download away")
+        bb.accepted.connect(self._ok); bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def _ok(self):
+        if self.r_new.isChecked() and not self.new_name.text().strip():
+            QMessageBox.warning(self, "Name", "Type a name for the new playlist.")
+            return
+        self.accept()
+
+    def choice(self) -> tuple[str, str | None]:
+        """("new", name) | ("existing", name) | ("library", None)"""
+        if self.r_new.isChecked():
+            return "new", self.new_name.text().strip()
+        if self.r_existing.isChecked():
+            return "existing", self.existing.currentText()
+        return "library", None
 
 
 def download_from_youtube(main, current_playlist: str | None, has_unsaved: bool):
@@ -356,31 +400,41 @@ def download_from_youtube(main, current_playlist: str | None, has_unsaved: bool)
         QMessageBox.information(main, "Tools missing", "Install the download tools first (tab Phone (Discord), "
                                                         "step 1):\n\n" + "\n".join(tools.missing()))
         return
-    names = [pf.name for pf in sorted(main.lib.playlist_files, key=lambda p: p.name.casefold())]
-    d = YouTubeDialog(main, names, current_playlist)
+    d = YouTubeDialog(main)
     if d.exec() != QDialog.Accepted:
         return
-    text, pname = d.link.text(), d.playlist_name()
-    ref = None
-    if pname:
-        ref, close = svc.find_playlist(pname)
-        if not ref:
-            ref = svc.new_playlist_ref(pname)
+    text = d.link.text()
 
     def work(progress=None):
-        return svc.prepare(text, ref, (lambda m: progress(0, 0, m)) if progress else None)
+        return svc.prepare(text, None, (lambda m: progress(0, 0, m)) if progress else None)
 
     def prepared(prop):
-        lines = svc.describe(prop, limit=30) + ["", svc.playlist_effect(prop)]
-        plain = "\n".join(l.replace("**", "").replace("`", "") for l in lines)
+        names = [p.name for p in svc.playlists()]
+        summary = "\n".join(l.replace("**", "").replace("`", "") for l in svc.describe(prop, limit=500))
+        suggested = svc.suggested_playlist_name(prop)
+        w = WhereDialog(main, f"{prop.title}\n\n{summary}", names, current_playlist, suggested)
+        if w.exec() != QDialog.Accepted:
+            svc.cancel(prop.id)
+            return
+        kind, name = w.choice()
+        if kind == "library":
+            prop.playlist = None
+        else:
+            ref, _ = svc.find_playlist(name) if kind == "existing" else (None, [])
+            if kind == "new":
+                exact = [p for p in svc.playlists() if p.name.casefold() == name.casefold()]
+                if exact and QMessageBox.question(
+                        main, "Playlist exists", f"You already have a playlist called “{exact[0].name}”. "
+                        "Add the songs to it?") != QMessageBox.Yes:
+                    svc.cancel(prop.id)
+                    return
+                ref = exact[0] if exact else None
+            prop.playlist = ref or svc.new_playlist_ref(name)
         plan = svc.build_plan(prop)
         plan.title = f"Add from YouTube: {prop.title[:60]}"
         if not plan.ops:
             svc.cancel(prop.id)
-            QMessageBox.information(main, "Nothing to do", plain)
-            return
-        if QMessageBox.question(main, "Downloaded", plain + "\n\nShow the preview of these changes?") != QMessageBox.Yes:
-            svc.cancel(prop.id)
+            QMessageBox.information(main, "Nothing to do", svc.playlist_effect(prop).replace("**", ""))
             return
         from .gui import PlanDialog
         dlg = PlanDialog(plan, main)

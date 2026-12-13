@@ -464,7 +464,10 @@ class ConsolidateTab(QWidget):
         self.rmdirs.setChecked(True)
         self.cover = QCheckBox("Use an image found in a playlist folder (cover.jpg, folder.jpg…) as that playlist's cover")
         self.cover.setChecked(True)
-        for w in (self.retire, self.rmdirs, self.cover):
+        self.tidy = QCheckBox("Move playlist files that sit outside Playlists\\ into it (a playlist with the same "
+                              "name is merged, never replaced)")
+        self.tidy.setChecked(True)
+        for w in (self.retire, self.rmdirs, self.cover, self.tidy):
             lay.addWidget(w)
         lay.addWidget(QLabel("Folders to convert into playlists:"))
         self.folders = QListWidget()
@@ -500,7 +503,8 @@ class ConsolidateTab(QWidget):
                if self.folders.item(i).checkState() == Qt.Checked]
         opt = ConsolidateOptions(move_to_library=self.move.isChecked(), folders=sel,
                                  retire_old_m3u=self.retire.isChecked(), remove_empty_folders=self.rmdirs.isChecked(),
-                                 copy_folder_cover=self.cover.isChecked())
+                                 copy_folder_cover=self.cover.isChecked(),
+                                 tidy_stray_playlists=self.tidy.isChecked())
         try:
             plan = build_consolidation_plan(lib, self.main.groups, opt)
         except Exception as e:

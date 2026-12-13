@@ -4,11 +4,11 @@ Only youtube.com, music.youtube.com and youtu.be links are accepted. Downloads g
 folder inside .musiclib\\ (hidden from Jellyfin); nothing reaches the library until the user
 confirms, and then it goes through the normal import (duplicate check, Library\\Artist\\Album).
 
-Tools, found on PATH or in the usual winget / Chocolatey / Scoop places:
-  yt-dlp   (winget install yt-dlp.yt-dlp)
-  ffmpeg   (winget install Gyan.FFmpeg)      converts the audio to .m4a and embeds the cover
-  deno     (winget install DenoLand.Deno)    yt-dlp needs a JavaScript runtime for YouTube;
-                                             Node.js is used instead if that is what is installed
+Tools, found in Tarab's own tools folder (see toolsetup.py, "Install missing tools"), on PATH, or in
+the usual winget / Chocolatey / Scoop places:
+  yt-dlp
+  ffmpeg   converts the audio to .m4a and embeds the cover
+  deno     yt-dlp needs a JavaScript runtime for YouTube; Node.js is used instead if that is installed
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from .util import primary_artist
 YT_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be",
             "www.youtu.be"}
 URL_RE = re.compile(r"https?://[^\s<>]+", re.I)
-MAX_PLAYLIST_ITEMS = 100
+MAX_PLAYLIST_ITEMS = 500
 
 _NO_WINDOW = 0x08000000 if os.name == "nt" else 0   # CREATE_NO_WINDOW: no console pop-ups
 
@@ -80,7 +80,8 @@ def parse_link(text: str) -> Link | None:
 # ---------------------------------------------------------------- tools
 def _candidates(name: str) -> list[str]:
     exe = name + (".exe" if os.name == "nt" else "")
-    out = []
+    from .toolsetup import tools_dir
+    out = [os.path.join(tools_dir(), exe)]   # installed by Tarab itself (Install missing tools)
     w = shutil.which(name)
     if w:
         out.append(w)
@@ -122,11 +123,11 @@ class Tools:
     def missing(self) -> list[str]:
         out = []
         if not self.ytdlp:
-            out.append("yt-dlp  (winget install yt-dlp.yt-dlp)")
+            out.append("yt-dlp")
         if not self.ffmpeg:
-            out.append("ffmpeg  (winget install Gyan.FFmpeg)")
+            out.append("ffmpeg")
         if not self.js_path:
-            out.append("Deno  (winget install DenoLand.Deno)")
+            out.append("Deno")
         return out
 
 
@@ -195,7 +196,7 @@ def _explain(err: str) -> str:
         return "That link isn't a YouTube video or playlist."
     lines = [l for l in e.splitlines() if l.startswith("ERROR")] or e.splitlines()[-3:]
     return ("yt-dlp: " + " ".join(lines)[:400] +
-            "\nIf this keeps happening, update yt-dlp (winget upgrade yt-dlp.yt-dlp).")
+            "\nIf this keeps happening, update yt-dlp (/update in Discord, or Update yt-dlp in the app).")
 
 
 # ---------------------------------------------------------------- probe

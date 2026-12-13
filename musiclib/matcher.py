@@ -106,7 +106,10 @@ def suggest_keep(tracks: list[Track]) -> Track:
     """Best copy: highest bitrate, then has cover, then more tags, then larger, then shortest path."""
     def score(t: Track):
         tag_count = sum(bool(x) for x in (t.artist, t.title, t.album, t.isrc, t.track_no))
-        return (-(t.bitrate or 0), not t.has_cover, -tag_count, -t.size, len(t.path), t.path.casefold())
+        # equal quality: prefer the copy already in Library\ (it is in playlists already), then shorter paths
+        in_library = (os.sep + "library" + os.sep) in t.path.casefold()
+        return (-(t.bitrate or 0), not t.has_cover, -tag_count, -t.size, not in_library, len(t.path),
+                t.path.casefold())
     return sorted(tracks, key=score)[0]
 
 

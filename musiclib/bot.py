@@ -74,9 +74,12 @@ class ProposalView(discord.ui.View):
             self.add_item(sel)
         self.add_btn = discord.ui.Button(label="Add", style=discord.ButtonStyle.success, emoji="✅", row=4)
         self.add_btn.callback = self._add
+        self.new_btn = discord.ui.Button(label="New playlist", style=discord.ButtonStyle.primary, emoji="➕", row=4)
+        self.new_btn.callback = self._new_playlist
         self.cancel_btn = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary, emoji="✖️", row=4)
         self.cancel_btn.callback = self._cancel
         self.add_item(self.add_btn)
+        self.add_item(self.new_btn)
         self.add_item(self.cancel_btn)
         self.add_btn.disabled = self.prop.playlist is None and not self._has_work()
 
@@ -117,6 +120,27 @@ class ProposalView(discord.ui.View):
         for c in self.children:
             c.disabled = True
         self.stop()
+
+    async def _new_playlist(self, interaction: discord.Interaction):
+        view = self
+        suggested = self.bot.service.suggested_playlist_name(self.prop)
+        if self.prop.playlist and self.prop.playlist.path is None:
+            suggested = self.prop.playlist.name
+
+        class NameModal(discord.ui.Modal, title="New playlist"):
+            name = discord.ui.TextInput(label="Playlist name", default=suggested[:100] or None,
+                                        max_length=100, placeholder="e.g. Gym Mix")
+
+            async def on_submit(self, modal_interaction: discord.Interaction):
+                n = str(self.name.value).strip()
+                svc = view.bot.service
+                exact = [p for p in svc.playlists() if p.name.casefold() == n.casefold()]
+                view.prop.playlist = exact[0] if exact else svc.new_playlist_ref(n)
+                view.add_btn.disabled = False
+                note = f"“{exact[0].name}” already exists: the songs are added to it." if exact else None
+                await modal_interaction.response.edit_message(content=note, embed=view.embed(), view=view)
+
+        await interaction.response.send_modal(NameModal())
 
     async def _add(self, interaction: discord.Interaction):
         await interaction.response.defer()
@@ -372,7 +396,10 @@ class MusicBot(discord.Client):
             return
         view = ProposalView(self, prop, close)
         if not prop.playlist:
-            note = (note + "\n" if note else "") + "Which playlist? Choose below, then press **Add**."
+            sug = svc.suggested_playlist_name(prop)
+            ask = "Where should the songs go? Choose a playlist below, or press **➕ New playlist**" + \
+                  (f" (it suggests “{sug}”)" if sug else "") + ", then press **Add**."
+            note = (note + "\n" if note else "") + ask
         await status.edit(content=note or None, embed=view.embed(), view=view)
         view.message = status if isinstance(status, discord.Message) else None
 
@@ -404,8 +431,9 @@ def register_commands(bot: MusicBot):
             return await interaction.response.send_message("Only the owner can move the bot.", ephemeral=True)
         bot.cfg.update(botconfig.update(channel_id=interaction.channel_id, owner_id=interaction.user.id))
         await interaction.response.send_message(
-            "🎵 This is now the music channel. Paste a YouTube or YouTube Music link here "
-            "(optionally followed by a playlist name), or use `/add`.")
+            "🎵 This is now the music channel. Paste a YouTube or YouTube Music link here (a song or a whole "
+            "playlist, optionally followed by a playlist name), or use `/add`. Also: `/newplaylist`, "
+            "`/remove`, `/playlists`, `/show`, `/undo`, `/update`.")
 
     @tree.command(name="add", description="Download a YouTube / YouTube Music song or playlist into your library")
     @app_commands.describe(link="YouTube or YouTube Music link", playlist="Playlist to add it to (optional)")
@@ -420,6 +448,20 @@ def register_commands(bot: MusicBot):
         await interaction.response.send_message(f"🔗 {link}" + (f"  →  {playlist}" if playlist else ""))
         status = await interaction.channel.send("⏳ Looking the link up…")
         await bot.run_add(link, playlist or "", status)
+
+    @tree.command(name="newplaylist", description="Create a new, empty playlist")
+    @app_commands.describe(name="Name of the new playlist")
+    async def newplaylist_cmd(interaction: discord.Interaction, name: str):
+        if await deny(interaction):
+            return
+        await interaction.response.defer()
+        try:
+            async with bot.job_lock:
+                jid, ref = await asyncio.to_thread(bot.service.create_playlist, name)
+        except (dl.DownloadError, LibraryBusy) as e:
+            return await interaction.followup.send(f"⚠️ {e}")
+        await interaction.followup.send(f"➕ Created the playlist **{ref.name}** (empty). Add songs with "
+                                        f"`/add` and pick it, or paste a link followed by `{ref.name}`.")
 
     @tree.command(name="playlists", description="List your playlists")
     async def playlists_cmd(interaction: discord.Interaction):
