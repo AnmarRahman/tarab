@@ -836,6 +836,10 @@ class JellyfinCard(QFrame):
 
         def work(progress=None):
             jf = Jellyfin()
+            st = jf.state()
+            if st.running:
+                pct = f" ({st.percent:.0f}% done)" if st.percent is not None else ""
+                return f"Jellyfin is already scanning{pct}, so no new scan was started."
             if lib_id:
                 lib = next((l for l in jf.libraries() if l.id == lib_id), None)
                 if lib:

@@ -503,7 +503,9 @@ class JellyfinTests(unittest.TestCase):
                     self.assertNotIn(b"abc123secret", f.read())
                 self.assertEqual(botconfig.load_secret("jellyfin_key"), "abc123secret")
                 self.assertTrue(jellyfin.configured())
-                self.assertEqual(jellyfin.autoscan_music(None)[:1], "(")   # localhost:8096 not running here
+                with mock.patch.object(jellyfin.SCHEDULER, "request") as req:
+                    self.assertIn("about a minute", jellyfin.autoscan_music(None))
+                    req.assert_called_once()
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -545,6 +547,49 @@ class CleanEnvTests(unittest.TestCase):
             env = updater.clean_env()
         self.assertFalse([k for k in env if k.upper().startswith(("_PYI", "_MEIPASS"))])
         self.assertEqual(env["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+
+
+class ScanSchedulerTests(unittest.TestCase):
+    """Several changes in a row lead to one music scan, and never while Jellyfin is already scanning."""
+
+    def test_one_scan_after_quiet_and_waits_for_running_scan(self):
+        import time as _t
+        from musiclib import jellyfin
+        calls, state = [], {"running": False, "polls": 0}
+
+        class FakeJF:
+            def __init__(self, *a, **k):
+                pass
+
+            def state(self):
+                state["polls"] += 1
+                return jellyfin.ScanState(state["running"], 50.0 if state["running"] else None, [])
+
+            def music_library(self, root):
+                return jellyfin.Library("m1", "Music", "music", [], None, "Idle")
+
+            def scan(self, lib):
+                calls.append(lib.id)
+
+            def scan_all(self):
+                calls.append("all")
+
+        sched = jellyfin._MusicScanScheduler()
+        with mock.patch.object(jellyfin, "Jellyfin", FakeJF), \
+                mock.patch.object(jellyfin, "QUIET_SECONDS", 0.3), mock.patch.object(jellyfin, "POLL_SECONDS", 0.2):
+            for _ in range(5):                       # a burst of edits
+                sched.request("root"); _t.sleep(0.05)
+            _t.sleep(1.0)
+            self.assertEqual(calls, ["m1"])          # one scan, not five
+            self.assertFalse(sched.pending)
+            state["running"] = True                  # Jellyfin busy: the next request waits
+            sched.request("root"); _t.sleep(1.0)
+            self.assertEqual(calls, ["m1"])
+            state["running"] = False
+            _t.sleep(0.8)
+            self.assertEqual(calls, ["m1", "m1"])     # asked once it finished
+            sched.request("root"); sched.flush()      # closing the app: ask now
+            self.assertEqual(calls, ["m1", "m1", "m1"])
 
 
 class BotWiringTests(unittest.TestCase):

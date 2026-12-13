@@ -575,6 +575,14 @@ def register_commands(bot: MusicBot):
         await interaction.response.defer()
         try:
             jf = jellyfin.Jellyfin()
+            st = await asyncio.to_thread(jf.state)
+            if st.running:   # don't queue a second scan behind the one that's running
+                pct = f" ({st.percent:.0f}%)" if st.percent is not None else ""
+                status = await interaction.channel.send(f"🔄 Jellyfin is already scanning{pct}; following that one.")
+                await interaction.followup.send("A scan is already running, so I didn't start another.",
+                                                ephemeral=True)
+                bot.loop.create_task(_follow_scan(jf, status, "your libraries"))
+                return
             if library and library != "__all__":
                 lib = await asyncio.to_thread(jf.find_library, library)
                 if not lib:
@@ -764,6 +772,7 @@ def register_commands(bot: MusicBot):
                                       f"seconds. (Restart the app on the PC too if it's open.){notes}")
             updater.launch(["--bot", "--after-update"])
             log.info("updated to %s, restarting", rel.version)
+            await asyncio.to_thread(jellyfin.SCHEDULER.flush)
             bot.restarting = True
             await bot.close()
 

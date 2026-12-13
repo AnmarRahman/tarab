@@ -1719,13 +1719,18 @@ class MainWindow(QMainWindow):
 
     def jellyfin_autoscan(self):
         """Ask Jellyfin to scan the music library (if set up in Settings → Jellyfin), in the background."""
-        import threading
         from . import jellyfin
         if not jellyfin.configured() or not self.lib:
             return
         root = self.lib.root
-        threading.Thread(target=lambda: jellyfin.autoscan_music(root), daemon=True).start()
-        self.statusBar().showMessage("Asked Jellyfin to scan your music.", 6000)
+        note = jellyfin.autoscan_music(root)
+        if note:
+            self.statusBar().showMessage(note, 6000)
+
+    def closeEvent(self, e):                                        # noqa: N802
+        from . import jellyfin
+        jellyfin.SCHEDULER.flush()      # a scan still waiting for its quiet minute: ask for it now
+        super().closeEvent(e)
 
 
 def _dark_palette(app: QApplication):

@@ -7,7 +7,10 @@ list of libraries and starts scans; it never changes Jellyfin's settings.
 from __future__ import annotations
 
 import json
+import logging
 import os
+import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -132,19 +135,96 @@ class Jellyfin:
                            "&ImageRefreshMode=Default&ReplaceAllMetadata=false&ReplaceAllImages=false")
 
 
+QUIET_SECONDS = 60          # wait this long after the last change before asking for a scan
+POLL_SECONDS = 20           # while Jellyfin is busy scanning, check again this often
+MAX_WAIT_SECONDS = 45 * 60  # give up waiting for a running scan after this long, and ask anyway
+
+log = logging.getLogger("tarab.jellyfin")
+
+
+class _MusicScanScheduler:
+    """One music scan after things go quiet, and never while Jellyfin is already scanning.
+
+    Every change calls request(); the scan is asked for QUIET_SECONDS after the *last* request, so a
+    burst of edits (or several /add) leads to a single scan. If Jellyfin is busy, it waits for that scan
+    to finish first, so scans never stack up."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._due: float | None = None
+        self._root: str | None = None
+        self._thread: threading.Thread | None = None
+        self.last_note = ""
+
+    @property
+    def pending(self) -> bool:
+        with self._lock:
+            return self._due is not None
+
+    def request(self, music_root: str | None) -> None:
+        with self._lock:
+            self._due = time.monotonic() + QUIET_SECONDS
+            self._root = music_root
+            if self._thread and self._thread.is_alive():
+                return
+            self._thread = threading.Thread(target=self._run, name="jellyfin-music-scan", daemon=True)
+            self._thread.start()
+
+    def flush(self) -> None:
+        """Ask now (e.g. the app is closing) if a scan is still waiting for its quiet moment."""
+        with self._lock:
+            if self._due is None:
+                return
+            self._due = time.monotonic()
+        if self._thread:
+            self._thread.join(timeout=8)
+
+    def _run(self) -> None:
+        waited = 0.0
+        while True:
+            with self._lock:
+                due, root = self._due, self._root
+            if due is None:
+                return
+            now = time.monotonic()
+            if now < due:
+                time.sleep(min(due - now, 1.0))
+                continue
+            try:
+                jf = Jellyfin()
+                if jf.state().running and waited < MAX_WAIT_SECONDS:
+                    time.sleep(POLL_SECONDS)
+                    waited += POLL_SECONDS
+                    continue
+                lib = jf.music_library(root)
+                started = time.monotonic()
+                if lib:
+                    jf.scan(lib)
+                    self.last_note = f"asked Jellyfin to scan “{lib.name}”"
+                else:
+                    jf.scan_all()
+                    self.last_note = "asked Jellyfin to scan all libraries (no music library found)"
+                log.info(self.last_note)
+            except JellyfinError as e:
+                log.warning("couldn't ask Jellyfin to scan: %s", e)
+                with self._lock:
+                    self._due = None
+                return
+            waited = 0.0
+            with self._lock:
+                if self._due is not None and self._due <= started:   # no new change meanwhile: done
+                    self._due = None
+                    return
+
+
+SCHEDULER = _MusicScanScheduler()
+
+
 def autoscan_music(music_root: str | None = None) -> str:
-    """After Tarab changed the music folder: ask Jellyfin to scan the music library, if set up.
-    Returns a short note (empty when nothing was done). Never raises."""
+    """After Tarab changed the music folder: schedule one Jellyfin music scan (see _MusicScanScheduler).
+    Returns a short note for the user (empty when auto-scan is off or not set up). Never raises."""
     cfg = botconfig.load()
     if not cfg.get("jellyfin_autoscan", True) or not configured():
         return ""
-    try:
-        jf = Jellyfin()
-        lib = jf.music_library(music_root)
-        if lib:
-            jf.scan(lib)
-            return f"Jellyfin is scanning “{lib.name}”."
-        jf.scan_all()
-        return "Jellyfin is scanning all libraries."
-    except JellyfinError as e:
-        return f"(Couldn't ask Jellyfin to scan: {e})"
+    SCHEDULER.request(music_root)
+    return "Jellyfin will scan your music about a minute after your last change."
