@@ -1,0 +1,7 @@
+# sample files are test data: keep their bytes (line endings and encodings) exactly
+sample/** -text
+*.m4a binary
+*.mp3 binary
+*.jpg binary
+*.png binary
+*.ico binary

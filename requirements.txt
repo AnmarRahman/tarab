@@ -1,0 +1,4 @@
+PySide6-Essentials>=6.8
+mutagen>=1.47
+Send2Trash>=1.8
+discord.py>=2.4

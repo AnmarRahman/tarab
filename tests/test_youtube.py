@@ -1,0 +1,353 @@
+"""YouTube links, the add-from-link service and the Discord bot's wiring (no network: yt-dlp is faked)."""
+import asyncio
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+SAMPLE = os.path.join(os.path.dirname(HERE), "sample", "MUSIC")
+
+from musiclib import downloader as dl  # noqa: E402
+from musiclib import ops  # noqa: E402
+from musiclib.m3u import read_playlist  # noqa: E402
+from musiclib.matcher import find_duplicates  # noqa: E402
+from musiclib.planner import ConsolidateOptions, build_consolidation_plan  # noqa: E402
+from musiclib.playlists import load_editable, plan_playlist_changes  # noqa: E402
+from musiclib.scanner import scan  # noqa: E402
+from musiclib.service import MusicService  # noqa: E402
+from test_core import snapshot  # noqa: E402
+
+OPEN_ROAD = os.path.join(SAMPLE, "MUSIC PLAYLISTS FULL", "Road Trip", "The Example Band - Open Road.m4a")
+
+
+class LinkTests(unittest.TestCase):
+    def test_parse_link(self):
+        L = dl.parse_link("https://youtu.be/jNQXAC9IVRw?si=xyz")
+        self.assertEqual((L.kind, L.video_id, L.url), ("video", "jNQXAC9IVRw",
+                                                        "https://www.youtube.com/watch?v=jNQXAC9IVRw"))
+        L = dl.parse_link("https://music.youtube.com/watch?v=jNQXAC9IVRw&list=RDAMVMx Gym Mix")
+        self.assertEqual((L.kind, L.url, L.rest), ("video", "https://music.youtube.com/watch?v=jNQXAC9IVRw", "Gym Mix"))
+        L = dl.parse_link("<https://www.youtube.com/playlist?list=PLabc>")
+        self.assertEqual((L.kind, L.url), ("playlist", "https://www.youtube.com/playlist?list=PLabc"))
+        self.assertEqual(dl.parse_link("https://m.youtube.com/shorts/jNQXAC9IVRw").video_id, "jNQXAC9IVRw")
+        self.assertEqual(dl.parse_link("https://music.youtube.com/browse/MPREb_abc").kind, "playlist")
+        for bad in ["https://open.spotify.com/track/1A2b3C4d5E6f7G8h9I0jK1", "https://evil.com/watch?v=jNQXAC9IVRw",
+                    "https://youtube.com.evil.com/watch?v=jNQXAC9IVRw", "no link here", "https://www.youtube.com/@chan"]:
+            self.assertIsNone(dl.parse_link(bad), bad)
+
+    def test_clean_metadata(self):
+        m = dl.clean_metadata({"id": "abcdefghijk", "title": "Nour", "track": "نور", "artists": ["عقد الجلاد", "X"],
+                               "album": "حنين", "track_number": 3, "release_year": 2001})
+        self.assertEqual((m["title"], m["artist"], m["albumartist"], m["album"], m["track_no"], m["year"]),
+                         ("نور", "عقد الجلاد, X", "عقد الجلاد", "حنين", 3, "2001"))
+        m = dl.clean_metadata({"id": "abcdefghijk", "title": "Nova Lights - Midnight Drive (Official Music Video)",
+                               "channel": "NovaLightsVEVO", "upload_date": "20240102"})
+        self.assertEqual((m["artist"], m["title"], m["album"], m["track_no"], m["year"]),
+                         ("Nova Lights", "Midnight Drive", "Midnight Drive", 0, "2024"))
+        m = dl.clean_metadata({"id": "abcdefghijk", "title": "الود", "channel": "محمد وردي - Topic"})
+        self.assertEqual((m["artist"], m["title"]), ("محمد وردي", "الود"))
+        self.assertEqual(m["url"], "https://www.youtube.com/watch?v=abcdefghijk")
+
+
+@unittest.skipUnless(os.path.isfile(OPEN_ROAD), "run tools/make_sample.py sample first")
+class ServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="musiclib-yt-")
+        self.root = os.path.join(self.tmp, "MUSIC")
+        shutil.copytree(SAMPLE, self.root)
+        lib = scan(self.root)
+        gs = find_duplicates(lib.tracks)
+        for g in gs:
+            g.keep = g.suggested
+        ops.apply_plan(build_consolidation_plan(lib, gs, ConsolidateOptions()))
+        self.fake_videos = {}   # video id -> metadata dict for the fake download
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # fakes for yt-dlp ----------------------------------------------------------
+    def _probe(self, link, tools, timeout=120):
+        if link.kind == "playlist":
+            return dl.Probe("My playlist", "playlist", [dl.Entry(i, m["title"], m.get("artist", ""), 6, f"https://www.youtube.com/watch?v={i}")
+                                                         for i, m in self.fake_videos.items()])
+        m = self.fake_videos[link.video_id]
+        return dl.Probe(m["title"], "video", [dl.Entry(link.video_id, m["title"], m.get("artist", ""), 6, link.url)])
+
+    def _download(self, urls, out_dir, tools, progress=None, timeout=3600):
+        os.makedirs(out_dir, exist_ok=True)
+        files = []
+        for u in urls:
+            vid = u.rsplit("=", 1)[1]
+            p = os.path.join(out_dir, vid + ".m4a")
+            shutil.copy2(OPEN_ROAD, p)
+            from mutagen.mp4 import MP4
+            f = MP4(p)
+            for k in ("----:com.apple.iTunes:ISRC", "\xa9cmt", "aART", "trkn"):
+                f.pop(k, None)
+            f.save()
+            meta = dl.clean_metadata(dict(self.fake_videos[vid], id=vid))
+            dl.tag_file(p, meta)
+            files.append(dl.Downloaded(p, vid, meta))
+            if progress:
+                progress(f"Downloaded {len(files)} of {len(urls)}")
+        return files, []
+
+    def _svc(self):
+        svc = MusicService(self.root)
+        tools = dl.Tools("yt-dlp.exe", "ffmpeg.exe", "deno", "deno.exe")
+        p = [mock.patch.object(dl, "probe", self._probe), mock.patch.object(dl, "download", self._download),
+             mock.patch.object(MusicService, "tools", lambda s: tools)]
+        for x in p:
+            x.start(); self.addCleanup(x.stop)
+        return svc
+
+    # ---------------------------------------------------------------------------
+    def test_add_new_song_to_playlist_then_undo(self):
+        self.fake_videos = {"AAAAAAAAAAA": {"title": "نور", "track": "نور", "artists": ["عقد الجلاد"], "album": "حنين"}}
+        svc = self._svc()
+        before = snapshot(self.tmp)
+        ref, _ = svc.find_playlist("gym mix")            # case-insensitive
+        self.assertEqual(ref.name, "Gym Mix")
+        prop = svc.prepare("https://music.youtube.com/watch?v=AAAAAAAAAAA", ref)
+        self.assertEqual(prop.n_new, 1)
+        self.assertTrue(os.path.isdir(prop.staging))
+        self.assertIn(os.sep + ".musiclib" + os.sep + "incoming" + os.sep, prop.staging)
+        text = "\n".join(svc.describe(prop))
+        self.assertIn("نور", text)
+        self.assertIn("added to the end of **Gym Mix**", svc.playlist_effect(prop))
+        n0 = len(read_playlist(ref.path).entries)
+        jid, plan = svc.apply(prop.id)
+        self.assertTrue(jid)
+        self.assertEqual(plan.source, "discord")
+        dst = os.path.join(self.root, "Library", "عقد الجلاد", "حنين", "نور.m4a")
+        self.assertTrue(os.path.exists(dst))
+        self.assertFalse(os.path.exists(prop.staging))
+        pf = read_playlist(os.path.join(self.root, "Playlists", "Gym Mix.m3u8"))
+        self.assertEqual(len(pf.entries), n0 + 1)
+        self.assertEqual(os.path.normcase(pf.entries[-1].path), os.path.normcase(dst))
+        self.assertEqual(pf.missing, [])
+        # the bot can see its own batch and undo it
+        self.assertEqual(svc.last_batch()["id"], jid)
+        self.assertEqual(svc.undo(jid), [])
+        after = {k: v for k, v in snapshot(self.tmp).items() if ".musiclib" not in k}
+        self.assertEqual(after, {k: v for k, v in before.items() if ".musiclib" not in k})
+
+    def test_song_already_in_library(self):
+        self.fake_videos = {"BBBBBBBBBBB": {"title": "Open Road", "artist": "The Example Band"}}
+        svc = self._svc()
+        ref, _ = svc.find_playlist("سحر السودان")
+        prop = svc.prepare("https://youtu.be/BBBBBBBBBBB", ref)
+        self.assertEqual(prop.n_new, 0)
+        self.assertEqual(prop.items[0].action, "existing")
+        existing = prop.items[0].existing
+        self.assertTrue(existing.startswith(os.path.join(self.root, "Library")))
+        jid, plan = svc.apply(prop.id)
+        self.assertEqual(plan.counts().get("import", 0), 0)
+        pf = read_playlist(ref.path.replace(".m3u", ".m3u8") if ref.path.endswith(".m3u") else ref.path)
+        self.assertEqual(os.path.normcase(pf.entries[-1].path), os.path.normcase(existing))
+        self.assertEqual(find_duplicates(scan(self.root).tracks), [])
+
+    def test_same_video_not_downloaded_twice_and_new_playlist(self):
+        self.fake_videos = {"CCCCCCCCCCC": {"title": "Brand New", "artist": "Somebody"}}
+        svc = self._svc()
+        prop = svc.prepare("https://www.youtube.com/watch?v=CCCCCCCCCCC", None)   # library only
+        svc.apply(prop.id)
+        # second time: recognised by the YouTube id in the comment tag, nothing downloaded
+        with mock.patch.object(dl, "download", side_effect=AssertionError("must not download")):
+            prop2 = svc.prepare("https://youtu.be/CCCCCCCCCCC", svc.new_playlist_ref("Fresh Finds"))
+        self.assertEqual(len(prop2.have), 1)
+        self.assertIn("new playlist", svc.playlist_effect(prop2).lower())
+        jid, plan = svc.apply(prop2.id)
+        pf = read_playlist(os.path.join(self.root, "Playlists", "Fresh Finds.m3u8"))
+        self.assertEqual(len(pf.entries), 1)
+
+    def test_cancel_throws_download_away(self):
+        self.fake_videos = {"DDDDDDDDDDD": {"title": "Nope", "artist": "Nobody"}}
+        svc = self._svc()
+        before = snapshot(self.root)
+        prop = svc.prepare("https://youtu.be/DDDDDDDDDDD", None)
+        svc.cancel(prop.id)
+        self.assertFalse(os.path.exists(prop.staging))
+        self.assertEqual(snapshot(self.root), before)
+        with self.assertRaises(dl.DownloadError):
+            svc.apply(prop.id)
+
+    def test_lock_and_stale_playlist(self):
+        with ops.library_lock(self.root, "the Discord bot"):
+            with self.assertRaises(ops.LibraryBusy):
+                with ops.library_lock(self.root):
+                    pass
+        # the desktop app opened Gym Mix, then the bot changed it: saving must be refused
+        path = os.path.join(self.root, "Playlists", "Gym Mix.m3u8")
+        pl = load_editable(path)
+        self.fake_videos = {"EEEEEEEEEEE": {"title": "Other", "artist": "Band"}}
+        svc = self._svc()
+        ref, _ = svc.find_playlist("Gym Mix")
+        svc.apply(svc.prepare("https://youtu.be/EEEEEEEEEEE", ref).id)
+        pl.entries.pop()
+        plan = plan_playlist_changes(self.root, [pl], os.path.join(self.root, "Playlists"))
+        self.assertTrue(plan.validate())
+        self.assertIn("changed by another program", plan.validate()[0])
+
+
+class RemoveTests(unittest.TestCase):
+    """Removing songs from a playlist / from the library (shared by the app and the Discord bot)."""
+    setUp = ServiceTests.setUp
+    tearDown = ServiceTests.tearDown
+
+    def _song_in_most_playlists(self, svc):
+        lib = svc.rescan()
+        best, n = None, 0
+        for t in lib.tracks.values():
+            c = len(svc.playlists_containing(t.path))
+            if c > n:
+                best, n = t.path, c
+        self.assertIsNotNone(best)
+        return best, svc.playlists_containing(best)
+
+    def test_remove_from_playlist_only_then_undo(self):
+        svc = MusicService(self.root)
+        song, pls = self._song_in_most_playlists(svc)
+        before = snapshot(self.root)
+        ref = pls[0]
+        rem = svc.prepare_removal([song], ref, from_library=False)
+        self.assertIn("stays in your library", svc.removal_effect(rem))
+        jid, plan = svc.apply_removal(rem.id)
+        self.assertTrue(jid)
+        self.assertTrue(os.path.exists(song))                       # the file is untouched
+        self.assertNotIn(os.path.normcase(song), [os.path.normcase(e.path) for e in read_playlist(ref.path).entries])
+        for other in pls[1:]:                                       # other playlists keep it
+            self.assertIn(os.path.normcase(song), [os.path.normcase(e.path) for e in read_playlist(other.path).entries])
+        with self.assertRaises(dl.DownloadError):                   # a card can't be used twice
+            svc.apply_removal(rem.id)
+        self.assertEqual(svc.undo(jid), [])
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_remove_from_library_everywhere_then_undo(self):
+        svc = MusicService(self.root)
+        song, pls = self._song_in_most_playlists(svc)
+        before = snapshot(self.root)
+        rem = svc.prepare_removal([song], pls[0], from_library=True)
+        if len(pls) > 1:
+            self.assertEqual(sorted(next(iter(rem.also_in.values()))), sorted(p.name for p in pls[1:]))
+        jid, plan = svc.apply_removal(rem.id)
+        self.assertFalse(os.path.exists(song))
+        self.assertEqual(plan.counts().get("quarantine", 0) >= 1, True)
+        q = [o for o in plan.ops if o.category == "quarantine" and o.note == "removed from the library"]
+        self.assertEqual(len(q), 1)
+        self.assertTrue(os.path.exists(q[0].dst))                   # in quarantine, not deleted
+        self.assertEqual(svc.playlists_containing(song), [])
+        self.assertEqual(svc.undo(jid), [])
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_library_only_and_song_lookup(self):
+        svc = MusicService(self.root)
+        song, _ = self._song_in_most_playlists(svc)
+        from musiclib.service import song_key
+        self.assertEqual(svc.resolve_song(song_key(song), None), (song, []))
+        label = svc.song_label(song)
+        path, _ = svc.resolve_song(label, None)
+        self.assertEqual(path, song)
+        self.assertEqual(svc.resolve_song("no such song at all zzz", None), (None, []))
+        with self.assertRaises(dl.DownloadError):
+            svc.prepare_removal([song], None, from_library=False)  # nothing to do
+        rem = svc.prepare_removal([song], None, from_library=True)
+        jid, _ = svc.apply_removal(rem.id)
+        self.assertFalse(os.path.exists(song))
+        self.assertEqual(svc.undo(jid), [])
+        self.assertTrue(os.path.exists(song))
+
+    def test_still_listed_song_is_not_quarantined(self):
+        lib = scan(self.root)
+        pf = next(p for p in lib.playlist_files if p.entries)
+        pl = load_editable(pf.path)
+        plan = plan_playlist_changes(self.root, [pl], os.path.join(self.root, "Playlists"),
+                                     removals=[pl.entries[0]])
+        self.assertFalse(any(o.category == "quarantine" for o in plan.ops))
+        self.assertTrue(plan.warnings)
+
+
+class UpdaterTests(unittest.TestCase):
+    def test_versions(self):
+        from musiclib import updater
+        self.assertGreater(updater.parse_version("v1.10.0"), updater.parse_version("1.9.3"))
+        self.assertEqual(updater.parse_version("1.1.0"), (1, 1, 0))
+
+    def test_install_swaps_exe_and_checks_hash(self):
+        import hashlib
+        import io
+        from musiclib import updater
+
+        def read(p):
+            with open(p, "rb") as f:
+                return f.read()
+        tmp = tempfile.mkdtemp(prefix="tarab-upd-")
+        try:
+            cur = os.path.join(tmp, "Tarab.exe")
+            with open(cur, "wb") as f:
+                f.write(b"MZ old")
+            new_bytes = b"MZ new version" * 1000
+            good = hashlib.sha256(new_bytes).hexdigest()
+            rel = updater.Release("9.9.9", "notes", "https://x/Tarab.exe", "https://x/Tarab.exe.sha256",
+                                  len(new_bytes), "")
+
+            def fake_open(sha):
+                class R(io.BytesIO):
+                    def __enter__(self): return self
+                    def __exit__(self, *a): self.close()
+                return lambda req, timeout=0: R(new_bytes)
+
+            with mock.patch.object(updater, "is_frozen", lambda: True), \
+                    mock.patch.object(updater, "exe_path", lambda: cur), \
+                    mock.patch.object(updater.urllib.request, "urlopen", fake_open(good)):
+                with mock.patch.object(updater, "_get", lambda url, timeout=20: b"0" * 64 + b"  Tarab.exe"):
+                    with self.assertRaises(updater.UpdateError):     # wrong checksum: nothing changes
+                        updater.install(rel)
+                self.assertEqual(read(cur), b"MZ old")
+                self.assertEqual(sorted(os.listdir(tmp)), ["Tarab.exe"])
+                with mock.patch.object(updater, "_get", lambda url, timeout=20: (good + "  Tarab.exe").encode()):
+                    updater.install(rel)
+                self.assertEqual(read(cur), new_bytes)
+                self.assertEqual(read(os.path.join(tmp, "Tarab.old.exe")), b"MZ old")
+                updater.cleanup_old()
+                self.assertEqual(sorted(os.listdir(tmp)), ["Tarab.exe"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class BotWiringTests(unittest.TestCase):
+    def test_token_roundtrip_and_commands(self):
+        tmp = tempfile.mkdtemp(prefix="musiclib-cfg-")
+        try:
+            with mock.patch.dict(os.environ, {"APPDATA": tmp}):
+                from musiclib import botconfig
+                botconfig.save_token("MTIzNDU2Nzg5MDEyMzQ1Njc4.abc.def")
+                with open(os.path.join(tmp, "MusicLibraryTidy", "discord_token.bin"), "rb") as f:
+                    self.assertNotIn(b"MTIz", f.read())          # encrypted on disk
+                self.assertEqual(botconfig.load_token(), "MTIzNDU2Nzg5MDEyMzQ1Njc4.abc.def")
+                from musiclib.gui_phone import app_id_from_token
+                self.assertEqual(app_id_from_token(botconfig.load_token()), "123456789012345678")
+                botconfig.update(library_root=tmp, channel_id=5)
+                self.assertEqual(botconfig.load()["channel_id"], 5)
+
+                from musiclib.bot import MusicBot
+
+                async def build():
+                    b = MusicBot(botconfig.load(), True)
+                    names = sorted(c.name for c in b.tree.get_commands())
+                    why = [b.allowed(1, 5), ]
+                    await b.close()
+                    return names, why
+                names, why = asyncio.run(build())
+                self.assertEqual(names, ["add", "link", "playlists", "remove", "show", "status", "undo", "update"])
+                self.assertIn("owner", why[0])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

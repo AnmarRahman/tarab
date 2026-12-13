@@ -1,0 +1,630 @@
+"""Discord bot: send a YouTube / YouTube Music link from your phone, pick a playlist, confirm.
+
+Runs on the PC that holds the music (Tarab.exe --bot). Only one Discord channel and
+one Discord user (set with /link) can use it. Nothing changes in the library until the owner
+presses "Add"; every change is a normal undoable batch (also listed in the desktop app).
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import logging.handlers
+import os
+import sys
+import time
+import traceback
+
+import discord
+from discord import app_commands
+
+from . import botconfig
+from . import downloader as dl
+from .ops import LibraryBusy
+from .service import MusicService, PlaylistRef, Proposal, Removal
+
+log = logging.getLogger("musicbot")
+LIBRARY_ONLY = "__library_only__"
+VIEW_TIMEOUT = 24 * 3600
+COLOR = 0x1DB954
+
+
+def _setup_logging():
+    h = logging.handlers.RotatingFileHandler(botconfig.log_path(), maxBytes=1_000_000, backupCount=2,
+                                             encoding="utf-8")
+    h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.addHandler(h)
+    if sys.stderr:
+        root.addHandler(logging.StreamHandler())
+    logging.getLogger("discord.gateway").setLevel(logging.WARNING)
+
+
+def _chunks(lines: list[str], size: int = 1900) -> list[str]:
+    out, cur = [], ""
+    for l in lines:
+        if len(cur) + len(l) + 1 > size:
+            out.append(cur); cur = ""
+        cur += l + "\n"
+    if cur:
+        out.append(cur)
+    return out or ["(empty)"]
+
+
+# ====================================================================== proposal message
+class ProposalView(discord.ui.View):
+    def __init__(self, bot: "MusicBot", prop: Proposal, close: list[PlaylistRef] | None = None):
+        super().__init__(timeout=VIEW_TIMEOUT)
+        self.bot, self.prop = bot, prop
+        self.message: discord.Message | None = None
+        pls = bot.service.playlists()
+        # put close matches (for a typed name that matched several) first
+        if close:
+            keys = {p.name for p in close}
+            pls = close + [p for p in pls if p.name not in keys]
+        opts = [discord.SelectOption(label="📚 Library only (no playlist)", value=LIBRARY_ONLY)]
+        opts += [discord.SelectOption(label=p.name[:100], value=p.name[:100], description=f"{p.count} songs")
+                 for p in pls[:99]]
+        chunks = [opts[i:i + 25] for i in range(0, len(opts), 25)][:4]
+        for n, ch in enumerate(chunks):
+            first, last = ch[0].label.lstrip("📚 "), ch[-1].label
+            ph = "Choose the playlist…" if len(chunks) == 1 else f"Playlists {first[:12]} … {last[:12]}"
+            sel = discord.ui.Select(placeholder=ph, options=ch, row=n)
+            sel.callback = self._make_select(sel)
+            self.add_item(sel)
+        self.add_btn = discord.ui.Button(label="Add", style=discord.ButtonStyle.success, emoji="✅", row=4)
+        self.add_btn.callback = self._add
+        self.cancel_btn = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary, emoji="✖️", row=4)
+        self.cancel_btn.callback = self._cancel
+        self.add_item(self.add_btn)
+        self.add_item(self.cancel_btn)
+        self.add_btn.disabled = self.prop.playlist is None and not self._has_work()
+
+    def _has_work(self) -> bool:
+        return any(True for _ in self.prop.items)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.bot.cfg.get("owner_id"):
+            await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
+            return False
+        return True
+
+    def embed(self) -> discord.Embed:
+        p = self.prop
+        e = discord.Embed(title=p.title[:250], url=p.link.url, color=COLOR,
+                          description="\n".join(self.bot.service.describe(p))[:3900])
+        target = p.playlist.name + (" (new)" if p.playlist and p.playlist.path is None else "") if p.playlist \
+            else "— library only —"
+        e.add_field(name="Playlist", value=target[:1000], inline=False)
+        e.add_field(name="What happens when you press Add", value=self.bot.service.playlist_effect(p)[:1000],
+                    inline=False)
+        e.set_footer(text="Nothing has changed yet. Pick another playlist below if you like.")
+        return e
+
+    def _make_select(self, sel: discord.ui.Select):
+        async def cb(interaction: discord.Interaction):
+            v = sel.values[0]
+            if v == LIBRARY_ONLY:
+                self.prop.playlist = None
+            else:
+                ref, _ = self.bot.service.find_playlist(v)
+                self.prop.playlist = ref or self.bot.service.new_playlist_ref(v)
+            self.add_btn.disabled = self.prop.playlist is None and not self._has_work()
+            await interaction.response.edit_message(embed=self.embed(), view=self)
+        return cb
+
+    def _finish(self):
+        for c in self.children:
+            c.disabled = True
+        self.stop()
+
+    async def _add(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        self._finish()
+        await interaction.edit_original_response(content="⏳ Adding…", embed=self.embed(), view=self)
+        try:
+            async with self.bot.job_lock:
+                jid, plan = await asyncio.to_thread(self.bot.service.apply, self.prop.id)
+        except LibraryBusy as e:
+            await interaction.edit_original_response(content=f"⏸️ {e}", view=self._retry_view())
+            return
+        except Exception as e:
+            log.exception("apply failed")
+            await interaction.edit_original_response(content=f"⚠️ That didn't work: {str(e)[:1500]}", view=None)
+            return
+        p = self.prop
+        if not jid:
+            msg = "Nothing to change: it was all there already."
+        else:
+            c = plan.counts()
+            bits = []
+            if p.n_new:
+                bits.append(f"{p.n_new} new song(s) in the library")
+            if p.playlist:
+                bits.append(f"playlist **{p.playlist.name}** updated")
+            if c.get("quarantine"):
+                bits.append(f"{c['quarantine']} file(s) set aside in quarantine")
+            msg = "✅ Done: " + ", ".join(bits) + ".\nJellyfin shows it after its next library scan. " \
+                  "Changed your mind? `/undo`"
+        await interaction.edit_original_response(content=msg, embed=self.embed(), view=None)
+
+    def _retry_view(self):
+        v = discord.ui.View(timeout=VIEW_TIMEOUT)
+        b = discord.ui.Button(label="Try again", style=discord.ButtonStyle.primary)
+
+        async def again(interaction: discord.Interaction):
+            if interaction.user.id != self.bot.cfg.get("owner_id"):
+                return await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
+            await self._add(interaction)
+        b.callback = again
+        v.add_item(b)
+        return v
+
+    async def _cancel(self, interaction: discord.Interaction):
+        self.bot.service.cancel(self.prop.id)
+        self._finish()
+        await interaction.response.edit_message(content="✖️ Cancelled. Nothing was changed and the download "
+                                                        "was thrown away.", embed=self.embed(), view=None)
+
+    async def on_timeout(self):
+        self.bot.service.cancel(self.prop.id)
+        if self.message:
+            try:
+                await self.message.edit(content="⌛ Expired, nothing was changed. Send the link again.", view=None)
+            except discord.HTTPException:
+                pass
+
+
+class RemoveView(discord.ui.View):
+    """Confirm card for /remove: nothing changes until the owner presses Remove."""
+
+    def __init__(self, bot: "MusicBot", rem: Removal):
+        super().__init__(timeout=VIEW_TIMEOUT)
+        self.bot, self.rem = bot, rem
+        self.message: discord.Message | None = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.bot.cfg.get("owner_id"):
+            await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
+            return False
+        return True
+
+    def embed(self) -> discord.Embed:
+        r = self.rem
+        where = []
+        if r.playlist:
+            where.append(f"playlist {r.playlist.name}")
+        if r.from_library:
+            where.append("your library")
+        e = discord.Embed(title=f"Remove from {' and '.join(where)}"[:250], color=0xE5534B,
+                          description="\n".join(self.bot.service.describe_removal(r))[:3900])
+        e.add_field(name="What happens when you press Remove", value=self.bot.service.removal_effect(r)[:1000],
+                    inline=False)
+        e.set_footer(text="Nothing has changed yet.")
+        return e
+
+    def _finish(self):
+        for c in self.children:
+            c.disabled = True
+        self.stop()
+
+    @discord.ui.button(label="Remove", style=discord.ButtonStyle.danger, emoji="🗑️")
+    async def remove(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        self._finish()
+        await interaction.edit_original_response(content="⏳ Removing…", embed=self.embed(), view=self)
+        try:
+            async with self.bot.job_lock:
+                jid, plan = await asyncio.to_thread(self.bot.service.apply_removal, self.rem.id)
+        except LibraryBusy as e:
+            self.rem.done = False
+            await interaction.edit_original_response(content=f"⏸️ {e} Run `/remove` again in a moment.", view=None)
+            return
+        except Exception as e:
+            log.exception("remove failed")
+            await interaction.edit_original_response(content=f"⚠️ That didn't work: {str(e)[:1500]}", view=None)
+            return
+        if not jid:
+            msg = "Nothing to change: it wasn't there any more."
+        else:
+            msg = "🗑️ Done." + (" The file is in the quarantine folder." if self.rem.from_library else "") + \
+                  "\nJellyfin updates after its next library scan. Changed your mind? `/undo`"
+        await interaction.edit_original_response(content=msg, embed=self.embed(), view=None)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, emoji="✖️")
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.bot.service.cancel(self.rem.id)
+        self._finish()
+        await interaction.response.edit_message(content="✖️ Cancelled. Nothing was changed.", embed=self.embed(),
+                                                view=None)
+
+    async def on_timeout(self):
+        self.bot.service.cancel(self.rem.id)
+        if self.message:
+            try:
+                await self.message.edit(content="⌛ Expired, nothing was changed.", view=None)
+            except discord.HTTPException:
+                pass
+
+
+class UndoView(discord.ui.View):
+    def __init__(self, bot: "MusicBot", batch: dict):
+        super().__init__(timeout=600)
+        self.bot, self.batch = bot, batch
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.bot.cfg.get("owner_id"):
+            await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Undo it", style=discord.ButtonStyle.danger)
+    async def undo(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="⏳ Undoing…", view=None)
+        try:
+            async with self.bot.job_lock:
+                problems = await asyncio.to_thread(self.bot.service.undo, self.batch["id"])
+        except Exception as e:
+            await interaction.edit_original_response(content=f"⚠️ Undo failed: {str(e)[:1500]}")
+            return
+        if problems:
+            await interaction.edit_original_response(
+                content="Undone, except:\n" + "\n".join(f"• {p}" for p in problems[:10])[:1800])
+        else:
+            await interaction.edit_original_response(content=f"↩️ Undone: {self.batch.get('title', '')}")
+
+    @discord.ui.button(label="Keep it", style=discord.ButtonStyle.secondary)
+    async def keep(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="OK, nothing undone.", view=None)
+
+
+# ====================================================================== bot
+class MusicBot(discord.Client):
+    def __init__(self, cfg: dict, message_content: bool):
+        intents = discord.Intents.default()
+        intents.message_content = message_content
+        super().__init__(intents=intents)
+        self.cfg = cfg
+        self.message_content = message_content
+        self.tree = app_commands.CommandTree(self)
+        self.service = MusicService(cfg["library_root"], cfg.get("ytdlp_path") or None)
+        self.job_lock = asyncio.Lock()
+        self.restarting = False
+        register_commands(self)
+
+    async def setup_hook(self):
+        await asyncio.to_thread(self.service.rescan)
+        n = await asyncio.to_thread(self.service.clean_old_staging)
+        if n:
+            log.info("removed %d unconfirmed download folder(s)", n)
+
+    async def on_ready(self):
+        for g in self.guilds:   # per-server sync: commands show up at once
+            self.tree.copy_global_to(guild=g)
+            await self.tree.sync(guild=g)
+        log.info("online as %s in %d server(s); library %s; message content %s", self.user, len(self.guilds),
+                 self.service.root, "on" if self.message_content else "off (paste links with @mention or /add)")
+
+    async def on_guild_join(self, guild):
+        self.tree.copy_global_to(guild=guild)
+        await self.tree.sync(guild=guild)
+
+    # -------------------------------------------------------------- checks
+    def allowed(self, user_id: int, channel_id: int) -> str | None:
+        """None if allowed, else the reason."""
+        if not self.cfg.get("channel_id"):
+            return "Type `/link` in the channel you want to use for music first."
+        if user_id != self.cfg.get("owner_id"):
+            return "Only the owner can use this bot."
+        if channel_id != self.cfg.get("channel_id"):
+            return f"Use <#{self.cfg['channel_id']}> for music."
+        return None
+
+    # -------------------------------------------------------------- pasted links
+    async def on_message(self, message: discord.Message):
+        if message.author.bot or message.channel.id != self.cfg.get("channel_id"):
+            return
+        if message.author.id != self.cfg.get("owner_id"):
+            return
+        text = message.content or ""
+        if self.user:
+            text = text.replace(f"<@{self.user.id}>", "").replace(f"<@!{self.user.id}>", "")
+        link = dl.parse_link(text)
+        if not link:
+            if "http" in text and (self.message_content or (self.user and self.user.mentioned_in(message))):
+                await message.reply("I only take YouTube and YouTube Music links.", mention_author=False)
+            return
+        status = await message.reply("⏳ Looking the link up…", mention_author=False)
+        await self.run_add(text, link.rest, status)
+
+    async def run_add(self, text: str, playlist_name: str, status: discord.Message | discord.WebhookMessage):
+        svc = self.service
+        loop = asyncio.get_running_loop()
+        last = {"t": 0.0, "msg": ""}
+
+        def progress(msg: str):
+            now = time.monotonic()
+            if msg == last["msg"] or now - last["t"] < 2.5:
+                return
+            last.update(t=now, msg=msg)
+            asyncio.run_coroutine_threadsafe(status.edit(content=f"⏳ {msg}"), loop)
+
+        ref, close = (None, [])
+        note = ""
+        if playlist_name:
+            ref, close = svc.find_playlist(playlist_name)
+            if not ref and close:
+                note = f"Several playlists match “{playlist_name}”: pick one below."
+            elif not ref:
+                ref = svc.new_playlist_ref(playlist_name)
+                note = f"No playlist called “{playlist_name}” yet: pressing Add creates it."
+        if self.job_lock.locked():
+            await status.edit(content="⏳ Waiting for the previous request to finish…")
+        try:
+            async with self.job_lock:
+                prop = await asyncio.to_thread(svc.prepare, text, ref, progress)
+        except dl.DownloadError as e:
+            await status.edit(content=f"⚠️ {str(e)[:1800]}")
+            return
+        except Exception as e:
+            log.exception("prepare failed")
+            await status.edit(content=f"⚠️ Something went wrong: {type(e).__name__}: {str(e)[:1500]}")
+            return
+        view = ProposalView(self, prop, close)
+        if not prop.playlist:
+            note = (note + "\n" if note else "") + "Which playlist? Choose below, then press **Add**."
+        await status.edit(content=note or None, embed=view.embed(), view=view)
+        view.message = status if isinstance(status, discord.Message) else None
+
+
+def register_commands(bot: MusicBot):
+    tree = bot.tree
+
+    async def playlist_autocomplete(interaction: discord.Interaction, current: str):
+        pls = bot.service.playlists()
+        cur = current.strip().casefold()
+        hits = [p for p in pls if cur in p.name.casefold()] if cur else pls
+        out = [app_commands.Choice(name=f"{p.name} ({p.count})"[:100], value=p.name[:100]) for p in hits[:24]]
+        if cur and not any(p.name.casefold() == cur for p in pls):
+            out.insert(0, app_commands.Choice(name=f"➕ New playlist: {current.strip()}"[:100],
+                                              value=current.strip()[:100]))
+        return out[:25]
+
+    async def deny(interaction: discord.Interaction) -> bool:
+        why = bot.allowed(interaction.user.id, interaction.channel_id)
+        if why:
+            await interaction.response.send_message(why, ephemeral=True)
+            return True
+        return False
+
+    @tree.command(name="link", description="Use this channel for music (the first person to run it becomes the owner)")
+    async def link_cmd(interaction: discord.Interaction):
+        owner = bot.cfg.get("owner_id")
+        if owner and owner != interaction.user.id:
+            return await interaction.response.send_message("Only the owner can move the bot.", ephemeral=True)
+        bot.cfg.update(botconfig.update(channel_id=interaction.channel_id, owner_id=interaction.user.id))
+        await interaction.response.send_message(
+            "🎵 This is now the music channel. Paste a YouTube or YouTube Music link here "
+            "(optionally followed by a playlist name), or use `/add`.")
+
+    @tree.command(name="add", description="Download a YouTube / YouTube Music song or playlist into your library")
+    @app_commands.describe(link="YouTube or YouTube Music link", playlist="Playlist to add it to (optional)")
+    @app_commands.autocomplete(playlist=playlist_autocomplete)
+    async def add_cmd(interaction: discord.Interaction, link: str, playlist: str | None = None):
+        if await deny(interaction):
+            return
+        if not dl.parse_link(link):
+            return await interaction.response.send_message("That isn't a YouTube or YouTube Music link.",
+                                                           ephemeral=True)
+        # a normal channel message (an interaction reply can only be edited for 15 minutes)
+        await interaction.response.send_message(f"🔗 {link}" + (f"  →  {playlist}" if playlist else ""))
+        status = await interaction.channel.send("⏳ Looking the link up…")
+        await bot.run_add(link, playlist or "", status)
+
+    @tree.command(name="playlists", description="List your playlists")
+    async def playlists_cmd(interaction: discord.Interaction):
+        if await deny(interaction):
+            return
+        await interaction.response.defer()
+        pls = await asyncio.to_thread(bot.service.playlists, True)
+        lines = [f"**{p.name}** — {p.count} songs" for p in pls] or ["No playlists yet."]
+        parts = _chunks(lines)
+        await interaction.followup.send(parts[0])
+        for p in parts[1:]:
+            await interaction.followup.send(p)
+
+    @tree.command(name="show", description="Show the songs in a playlist")
+    @app_commands.autocomplete(playlist=playlist_autocomplete)
+    async def show_cmd(interaction: discord.Interaction, playlist: str):
+        if await deny(interaction):
+            return
+        ref, close = bot.service.find_playlist(playlist)
+        if not ref:
+            names = ", ".join(p.name for p in close[:10])
+            return await interaction.response.send_message(
+                f"No playlist called “{playlist}”." + (f" Did you mean: {names}?" if names else ""), ephemeral=True)
+        await interaction.response.defer()
+        songs = await asyncio.to_thread(bot.service.playlist_songs, ref)
+        lines = [f"**{ref.name}** — {len(songs)} songs"] + [f"{i}. {s}" for i, s in enumerate(songs, 1)]
+        for p in _chunks(lines)[:5]:
+            await interaction.followup.send(p)
+
+    async def song_autocomplete(interaction: discord.Interaction, current: str):
+        ref = None
+        pl_name = getattr(interaction.namespace, "playlist", None)
+        if pl_name:
+            ref, _ = bot.service.find_playlist(pl_name)
+            if not ref:
+                return []
+        hits = await asyncio.to_thread(bot.service.search_songs, current, ref, 25)
+        from .service import song_key
+        return [app_commands.Choice(name=label[:100], value=song_key(p)) for label, p in hits]
+
+    async def existing_playlist_autocomplete(interaction: discord.Interaction, current: str):
+        cur = current.strip().casefold()
+        return [app_commands.Choice(name=f"{p.name} ({p.count})"[:100], value=p.name[:100])
+                for p in bot.service.playlists() if not cur or cur in p.name.casefold()][:25]
+
+    @tree.command(name="remove", description="Remove a song from a playlist, or from your whole library")
+    @app_commands.describe(
+        playlist="Playlist to take it out of (leave empty to pick from the whole library)",
+        song="The song (start typing to search)",
+        from_library="Also remove it from the library: out of every playlist, file moved to quarantine")
+    @app_commands.autocomplete(playlist=existing_playlist_autocomplete, song=song_autocomplete)
+    async def remove_cmd(interaction: discord.Interaction, song: str, playlist: str | None = None,
+                         from_library: bool = False):
+        if await deny(interaction):
+            return
+        svc = bot.service
+        ref = None
+        if playlist:
+            ref, close = svc.find_playlist(playlist)
+            if not ref:
+                names = ", ".join(p.name for p in close[:10])
+                return await interaction.response.send_message(
+                    f"No playlist called “{playlist}”." + (f" Did you mean: {names}?" if names else ""),
+                    ephemeral=True)
+        elif not from_library:
+            from_library = True   # no playlist given: the song comes out of the library
+        await interaction.response.defer()
+        path, close = await asyncio.to_thread(svc.resolve_song, song, ref)
+        if not path:
+            where = f"in **{ref.name}**" if ref else "in your library"
+            if close:
+                lines = [f"Several songs match “{song}” {where}; pick one from the list while typing:"]
+                lines += [f"• {label}" for label, _ in close[:10]]
+                return await interaction.followup.send("\n".join(lines)[:1900])
+            return await interaction.followup.send(f"I can't find “{song}” {where}.")
+        try:
+            rem = await asyncio.to_thread(svc.prepare_removal, [path], ref, from_library)
+        except dl.DownloadError as e:
+            return await interaction.followup.send(f"⚠️ {e}")
+        view = RemoveView(bot, rem)
+        view.message = await interaction.followup.send(embed=view.embed(), view=view, wait=True)
+
+    @tree.command(name="undo", description="Undo the last change the bot made")
+    async def undo_cmd(interaction: discord.Interaction):
+        if await deny(interaction):
+            return
+        b = await asyncio.to_thread(bot.service.last_batch)
+        if not b:
+            return await interaction.response.send_message("There's nothing from the bot to undo.")
+        await interaction.response.send_message(
+            f"Undo **{b.get('title', b['id'])}** (from {b.get('created', '?').replace('T', ' ')})? "
+            "Everything that batch changed goes back to how it was.",
+            view=UndoView(bot, b))
+
+    @tree.command(name="status", description="Is everything set up? (library, yt-dlp, ffmpeg, Deno)")
+    async def status_cmd(interaction: discord.Interaction):
+        if await deny(interaction):
+            return
+        await interaction.response.defer()
+        t = await asyncio.to_thread(bot.service.tools)
+        lib = await asyncio.to_thread(bot.service.library)
+        v = await asyncio.to_thread(dl.tool_version, t.ytdlp) if t.ytdlp else "missing"
+        lines = [f"📁 Library: `{bot.service.root}` — {len(lib.tracks)} songs, {len(lib.playlist_files)} playlists",
+                 f"⬇️ yt-dlp: {v}",
+                 f"🎞️ ffmpeg: {'found' if t.ffmpeg else 'missing'}",
+                 f"🟨 JavaScript runtime: {t.js_name or 'missing'}"]
+        if t.missing():
+            lines.append("Missing: " + "; ".join(t.missing()))
+        await interaction.followup.send("\n".join(lines))
+
+    @tree.command(name="update", description="Update Tarab itself and yt-dlp (also try this when downloads fail)")
+    async def update_cmd(interaction: discord.Interaction):
+        if await deny(interaction):
+            return
+        await interaction.response.defer()
+        from . import __version__, updater
+        out = await asyncio.to_thread(dl.self_update, bot.service.tools())
+        await interaction.followup.send(f"**yt-dlp**\n```\n{out[:1700]}\n```")
+        if not updater.is_frozen():
+            return await interaction.followup.send("Tarab runs from source code here: update it with git.")
+        try:
+            newer, rel = await asyncio.to_thread(updater.check)
+        except updater.UpdateError as e:
+            return await interaction.followup.send(f"⚠️ {e}")
+        if not newer:
+            return await interaction.followup.send(f"✅ Tarab {__version__} is the newest version.")
+        status = await interaction.channel.send(f"⏳ Updating Tarab {__version__} → {rel.version}…")
+        if bot.job_lock.locked():
+            await status.edit(content="⏳ Waiting for the current request to finish before updating…")
+        async with bot.job_lock:
+            try:
+                await asyncio.to_thread(updater.install, rel)
+            except updater.UpdateError as e:
+                return await status.edit(content=f"⚠️ {e}")
+            notes = f"\n>>> {rel.notes[:1200]}" if rel.notes else ""
+            await status.edit(content=f"✅ Updated to Tarab {rel.version}. Restarting the bot, back in a few "
+                                      f"seconds. (Restart the app on the PC too if it's open.){notes}")
+            updater.launch(["--bot", "--after-update"])
+            log.info("updated to %s, restarting", rel.version)
+            bot.restarting = True
+            await bot.close()
+
+
+# ====================================================================== entry point
+def _single_instance(wait: float = 0) -> bool:
+    """True if this is the only bot. After an update the old bot may still be closing: wait for it."""
+    if os.name != "nt":
+        return True
+    import ctypes
+    k = ctypes.windll.kernel32
+    deadline = time.monotonic() + wait
+    while True:
+        h = k.CreateMutexW(None, False, "Local\\MusicLibraryTidyDiscordBot")
+        if k.GetLastError() != 183:   # ERROR_ALREADY_EXISTS
+            _single_instance.h = h
+            return True
+        k.CloseHandle(h)
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(1)
+
+
+def run_bot() -> int:
+    _setup_logging()
+    from . import updater
+    updater.cleanup_old()
+    if not _single_instance(wait=60 if "--after-update" in sys.argv else 0):
+        log.info("the bot is already running")
+        return 0
+    cfg = botconfig.load()
+    token = botconfig.load_token()
+    if not token:
+        log.error("no Discord bot token saved: open the app, tab 'Phone (Discord)'")
+        return 2
+    if not cfg.get("library_root") or not os.path.isdir(cfg["library_root"]):
+        log.error("no music folder set (or it doesn't exist): open the app, tab 'Phone (Discord)'")
+        return 2
+    with open(os.path.join(botconfig.config_dir(), "bot.pid"), "w") as f:
+        f.write(str(os.getpid()))
+
+    async def main():
+        backoff = 5
+        message_content = True
+        while True:
+            bot = MusicBot(cfg, message_content)
+            try:
+                await bot.start(token)   # returns when the bot is closed (e.g. restarting after /update)
+                return 0
+            except discord.PrivilegedIntentsRequired:
+                log.warning("Message Content intent is off in the Discord developer portal: pasting plain links "
+                            "won't work, use /add or @mention the bot. (Turn it on under Bot → Privileged "
+                            "Gateway Intents to paste links directly.)")
+                message_content = False
+            except discord.LoginFailure:
+                log.error("Discord rejected the bot token. Save a new one in the app.")
+                return 3
+            except Exception:
+                log.error("bot stopped: %s", traceback.format_exc())
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 300)
+            finally:
+                if not bot.is_closed():
+                    await bot.close()
+
+    try:
+        return asyncio.run(main())
+    except KeyboardInterrupt:
+        return 0

@@ -1,0 +1,114 @@
+# Setting up Tarab on the Jellyfin VM
+
+Do all of this **on the Windows VM where your music and Jellyfin live**, signed in as your normal
+user. It takes about 15 minutes. Nothing here changes Jellyfin's own settings.
+
+## 1. Copy the app to the VM
+
+1. Copy `Tarab.exe` to the VM, for example by RDP copy-and-paste, a shared folder, or a
+   USB stick.
+2. Put it in a folder where it can stay, for example `C:\Users\<you>\Apps\Tarab\`.
+   The "start with Windows" shortcut points at this spot, so don't move the exe later.
+3. Double-click it. Windows may say *"Windows protected your PC"*, because the app isn't signed.
+   Click **More info → Run anyway**.
+
+## 2. Open your music folder
+
+1. Click **Open library folder…** in the toolbar.
+2. Choose the folder your Jellyfin music library points at. For example, that might be
+   `C:\Users\<you>\Desktop\MUSIC\MUSIC PLAYLISTS FULL` or its parent `MUSIC` folder: use
+   whichever one Jellyfin uses.
+3. The app scans it. This only reads your files and writes a hidden `.musiclib` folder for its cache.
+
+Recommended, but optional: sort out duplicates first in tabs **2. Duplicates** and **3. Consolidate**.
+Every step shows a preview before anything moves. The bot also works on your current folder layout.
+
+## 3. Install the download tools
+
+1. Open the **Phone (Discord)** tab.
+2. Under step 1, click **Install missing tools…**. A PowerShell window opens and installs three
+   free programs with winget, Windows' own package manager:
+   - **yt-dlp** downloads from YouTube.
+   - **ffmpeg** converts the audio to .m4a and adds the cover.
+   - **Deno** is needed by yt-dlp for YouTube.
+3. If winget asks you to accept its terms, type `Y`.
+4. When it says Done, close the window and click **Check again**. All three lines should show ✔.
+
+## 4. Create the music bot in Discord
+
+If you already have another bot, keep this one separate but let it join **the same server**. Two programs can't
+share one bot login: each one's slash commands would erase the other's.
+
+1. Go to <https://discord.com/developers/applications> and click **New Application**. Name it, for
+   example, `Tarab`. You can upload `icon.png` (next to the exe) as its picture.
+2. Click **Bot** on the left, then **Reset Token**, then **Copy**.
+3. On the same Bot page, scroll to **Privileged Gateway Intents** and turn on
+   **Message Content Intent**. Click **Save Changes**. This lets you paste links without typing a
+   command.
+4. Back in the app (step 3 of the tab), paste the token into the box and click **Save token**.
+   It's stored encrypted for your Windows user, and nowhere else.
+5. Click **Invite the bot to your server…**. Your browser opens Discord's invite page. Choose the
+   server you want to use, and click **Authorise**.
+6. In Discord, create a text channel for it, for example `#music`.
+
+## 5. Point the bot at your music and start it
+
+1. Under step 2 of the tab, click **Use the folder that's open in this app**.
+2. Under step 4, click **Start**. The status changes to "● Running", and the log shows
+   `online as Music#1234`.
+3. Tick **Start the bot when Windows starts**. The bot then runs in the background whenever you're
+   signed in to the VM, even with the app closed.
+4. In Discord, go to `#music` and type **/link**. That channel is now the music channel, and you are
+   the only person the bot listens to.
+
+## Using it from your phone
+
+In `#music`:
+
+- **Paste a link**, optionally with a playlist name after it:
+  `https://music.youtube.com/watch?v=… gym mix`
+  The bot downloads the song, checks it against your library, and replies with what will happen.
+  The reply has a menu to change the playlist, plus **Add** and **Cancel** buttons. Nothing changes
+  until you press **Add**.
+- `/add link:… playlist:…` does the same thing, and offers your playlist names as you type.
+- Typing a playlist name that doesn't exist creates that playlist when you press Add.
+- Links to playlists and albums work too: up to 100 songs, and songs you already have are skipped.
+
+What happens to the song:
+
+- **A new song** is saved as `Library\Artist\Album\Title.m4a` with its cover, and added to the end
+  of the playlist's `.m3u8` file.
+- **A song you already have** (same YouTube video, or same artist and title) isn't stored twice.
+  The playlist points at your existing copy.
+
+Other commands:
+
+- `/playlists` lists your playlists.
+- `/show` lists the songs in a playlist.
+- `/remove` takes a song out of a playlist. Pick the playlist, start typing the song's name and pick
+  it from the list. Set `from_library` to True to take it out of the whole library instead: out of
+  every playlist, and the file goes to the quarantine folder (not deleted). The bot shows what will
+  happen and waits for you to press **Remove**.
+- `/undo` reverses the bot's last change.
+- `/status` shows whether everything is set up.
+- `/update` updates Tarab itself (from GitHub) and yt-dlp, then restarts the bot. Try this first
+  when downloads start failing: YouTube changes often.
+
+Jellyfin shows new songs and changed playlists after its next library scan. With real-time
+monitoring on, that happens within a minute or so. Otherwise, run *Scan Media Library* in Jellyfin.
+
+## Good to know
+
+- **Undo:** every change is also listed in the app's **Quarantine & Undo** tab, where you can undo it
+  too. If you press Cancel in Discord, the download is thrown away and nothing changes.
+- **The VM must be on and you must be signed in** for the bot to answer. It starts at sign-in, not at
+  boot.
+- **The desktop app and the bot can both be open.** They take turns changing files. If you were
+  editing a playlist in the app while the bot changed it, the app asks you to rescan instead of
+  overwriting the bot's change.
+- **The bot log** is shown in the Phone (Discord) tab. The file is
+  `%APPDATA%\MusicLibraryTidy\bot.log`.
+- **Error "YouTube asked for a sign-in check":** YouTube's bot protection. Wait a while and try
+  again.
+- **Downloading from YouTube is against YouTube's terms of service.** It's for your personal library;
+  whether it's allowed for copyrighted music depends on where you live.

@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+dist/
+build/
+*.spec
+.venv/
+venv/
+# personal notes, not part of the app
+jellyfin-checkpoint.md
+.musiclib/

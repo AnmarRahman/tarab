@@ -1,0 +1,480 @@
+"""Add songs from a YouTube link to the library and a playlist, without the GUI.
+
+Used by the Discord bot (and the desktop app's "Download from YouTube" button). The flow is always:
+  prepare()  look the link up, skip songs the library already has (same YouTube video), download
+             the rest into .musiclib\\incoming\\<id>\\ and match them against the library;
+  describe   a proposal the user reads;
+  apply()    only after the user confirms: one journaled, undoable batch (new songs into
+             Library\\Artist\\Album\\, the playlist .m3u8 rewritten with the songs appended);
+  cancel()   delete the staged downloads (they never reached the library).
+
+Removing songs works the same way: prepare_removal() -> describe_removal() -> apply_removal().
+A song removed "from the library" goes to the quarantine folder and out of every playlist.
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import hashlib
+import os
+import shutil
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Callable
+
+from . import downloader as dl
+from .importer import ADD, USE_EXISTING, ImportItem, analyse_imports
+from .m3u import read_playlist
+from .ops import Plan, apply_plan, ensure_app_dir, list_journals, undo_journal
+from .playlists import EditablePlaylist, load_editable, plan_playlist_changes
+from .scanner import Library, scan
+from .util import APP_DIR_NAME, fmt_duration, long_path, norm_path, norm_text, safe_name
+
+Progress = Callable[[str], None]
+STAGING_MAX_AGE = 24 * 3600
+
+
+@dataclass
+class PlaylistRef:
+    name: str
+    path: str | None       # None: a new playlist, created on apply
+    count: int = 0
+
+
+@dataclass
+class Proposal:
+    id: str
+    link: dl.Link
+    title: str
+    staging: str
+    playlist: PlaylistRef | None
+    items: list[ImportItem] = field(default_factory=list)     # downloaded files and what to do
+    have: list[tuple[str, str]] = field(default_factory=list)  # (video title, library path) not downloaded
+    failed: list[str] = field(default_factory=list)
+    skipped_over_limit: bool = False
+    created: float = field(default_factory=time.time)
+    done: bool = False
+
+    def final_paths(self) -> list[str]:
+        out, seen = [], set()
+        for p in [it.final_path for it in self.items] + [p for _, p in self.have]:
+            if p and norm_path(p) not in seen:
+                seen.add(norm_path(p)); out.append(p)
+        return out
+
+    @property
+    def n_new(self) -> int:
+        return sum(1 for it in self.items if it.action == ADD and not it.in_library)
+
+
+@dataclass
+class Removal:
+    id: str
+    songs: list[str]                    # absolute paths
+    playlist: PlaylistRef | None        # take them out of this playlist (None: library only)
+    from_library: bool                  # also move the files to quarantine (and out of every playlist)
+    also_in: dict[str, list[str]] = field(default_factory=dict)   # norm path -> other playlist names
+    created: float = field(default_factory=time.time)
+    done: bool = False
+
+
+def song_key(path: str) -> str:
+    """Short, stable id for a song file (Discord choice values are limited to 100 characters)."""
+    return "s:" + hashlib.sha1(norm_path(path).encode("utf-8")).hexdigest()[:16]
+
+
+class MusicService:
+    def __init__(self, root: str, ytdlp_path: str | None = None, library_dir: str = "Library",
+                 playlists_dir: str = "Playlists", who: str = "discord"):
+        self.root = os.path.normpath(root)
+        self.ytdlp_path = ytdlp_path
+        self.library_dir = library_dir
+        self.playlists_dir = os.path.join(self.root, playlists_dir)
+        self.who = who
+        self.lib: Library | None = None
+        self.proposals: dict[str, Proposal | Removal] = {}
+        self._lock = threading.RLock()
+
+    # ------------------------------------------------------------- library
+    def tools(self) -> dl.Tools:
+        return dl.find_tools(self.ytdlp_path)
+
+    def rescan(self, progress: Progress | None = None) -> Library:
+        with self._lock:
+            def p(i, n, msg):
+                if progress and n and i % 200 == 0:
+                    progress(f"Reading the library… {i}/{n}")
+            self.lib = scan(self.root, p)
+            return self.lib
+
+    def library(self) -> Library:
+        return self.lib or self.rescan()
+
+    def playlists(self, fresh: bool = False) -> list[PlaylistRef]:
+        lib = self.rescan() if fresh or not self.lib else self.lib
+        out = []
+        for pf in sorted(lib.playlist_files, key=lambda p: p.name.casefold()):
+            out.append(PlaylistRef(pf.name, pf.path, len(pf.entries)))
+        return out
+
+    def find_playlist(self, name: str) -> tuple[PlaylistRef | None, list[PlaylistRef]]:
+        """(exact match, close matches). Matching ignores case, accents and punctuation."""
+        name = (name or "").strip()
+        if not name:
+            return None, []
+        pls = self.playlists()
+        key = norm_text(name)
+        exact = [p for p in pls if p.name.casefold() == name.casefold()] or \
+                [p for p in pls if norm_text(p.name) == key]
+        if exact:
+            return exact[0], []
+        close = [p for p in pls if key and (norm_text(p.name).startswith(key) or key in norm_text(p.name))]
+        if len(close) == 1:
+            return close[0], []
+        return None, close
+
+    def new_playlist_ref(self, name: str) -> PlaylistRef:
+        return PlaylistRef(safe_name(name.strip(), 100, "Playlist"), None, 0)
+
+    def playlist_songs(self, ref: PlaylistRef) -> list[str]:
+        if not ref.path:
+            return []
+        lib = self.library()
+        out = []
+        for e in read_playlist(ref.path).entries:
+            t = lib.track(e.path)
+            if t and t.title:
+                out.append(f"{t.display_artist} - {t.title}" if t.display_artist else t.title)
+            else:
+                out.append(e.title or os.path.splitext(os.path.basename(e.path))[0])
+        return out
+
+    # ------------------------------------------------------------- staging
+    def staging_root(self) -> str:
+        return os.path.join(self.root, APP_DIR_NAME, "incoming")
+
+    def clean_old_staging(self, max_age: float = STAGING_MAX_AGE) -> int:
+        """Remove download folders of proposals nobody confirmed (they never reached the library)."""
+        sr = self.staging_root()
+        n = 0
+        if not os.path.isdir(sr):
+            return 0
+        live = {norm_path(p.staging) for p in self.proposals.values() if isinstance(p, Proposal) and not p.done}
+        for d in os.listdir(sr):
+            full = os.path.join(sr, d)
+            if norm_path(full) in live or not os.path.isdir(full):
+                continue
+            if time.time() - os.path.getmtime(full) > max_age:
+                shutil.rmtree(long_path(full), ignore_errors=True)
+                n += 1
+        return n
+
+    # ------------------------------------------------------------- prepare
+    def prepare(self, text: str, playlist: PlaylistRef | None, progress: Progress | None = None) -> Proposal:
+        link = dl.parse_link(text)
+        if not link:
+            raise dl.DownloadError("That isn't a YouTube or YouTube Music link.")
+        tools = self.tools()
+        if not tools.ok:
+            raise dl.DownloadError("This PC is missing: " + "; ".join(tools.missing()))
+        say = progress or (lambda m: None)
+        say("Looking the link up…")
+        pr = dl.probe(link, tools)
+        if not pr.entries:
+            raise dl.DownloadError("That playlist is empty (or all its videos are unavailable).")
+        say("Checking your library…")
+        lib = self.rescan(progress)
+        by_vid = {}
+        for t in lib.tracks.values():
+            if t.youtube_id:
+                by_vid.setdefault(t.youtube_id, t.path)
+        pid = _dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
+        staging = os.path.join(self.staging_root(), pid)
+        ensure_app_dir(self.root)
+        prop = Proposal(pid, link, pr.title, staging, playlist, skipped_over_limit=pr.truncated)
+        todo = []
+        for e in pr.entries:
+            if e.id in by_vid:
+                prop.have.append((e.title, by_vid[e.id]))
+            else:
+                todo.append(e)
+        if todo:
+            files, errors = dl.download([e.url for e in todo], staging, tools, progress=say)
+            prop.failed = errors
+            if files:
+                say("Checking for songs you already have…")
+                prop.items = analyse_imports(lib, [f.path for f in files], library_dir=self.library_dir)
+        if not prop.items and not prop.have:
+            shutil.rmtree(long_path(staging), ignore_errors=True)
+            raise dl.DownloadError("Nothing could be downloaded.\n" + "\n".join(prop.failed[:3]))
+        with self._lock:
+            self.proposals[pid] = prop
+        return prop
+
+    # ------------------------------------------------------------- describe
+    def describe(self, prop: Proposal, limit: int = 15) -> list[str]:
+        """Human-readable lines: what will happen when the user confirms."""
+        lines = []
+        rel = lambda p: os.path.relpath(p, self.root)  # noqa: E731
+        shown = 0
+        for it in prop.items:
+            t = it.track
+            name = f"{t.display_artist} – {t.title}" if t.display_artist else (t.title or os.path.basename(it.src))
+            dur = fmt_duration(t.duration)
+            if shown < limit:
+                if it.action == ADD:
+                    lines.append(f"➕ **{name}** ({dur}) → new in `{rel(it.dst)}`")
+                elif it.action == USE_EXISTING:
+                    lines.append(f"♻️ **{name}** — you already have it (`{rel(it.existing)}`, {it.reason.lower()}); "
+                                 "the download is set aside")
+            shown += 1
+        for title, path in prop.have:
+            if shown < limit:
+                lines.append(f"✅ **{title}** — already in your library (`{rel(path)}`), not downloaded again")
+            shown += 1
+        if shown > limit:
+            lines.append(f"…and {shown - limit} more")
+        for e in prop.failed[:5]:
+            lines.append(f"⚠️ {e}")
+        if prop.skipped_over_limit:
+            lines.append(f"⚠️ Only the first {dl.MAX_PLAYLIST_ITEMS} videos of that playlist were taken.")
+        return lines
+
+    def playlist_effect(self, prop: Proposal) -> str:
+        if not prop.playlist:
+            return "No playlist chosen: the songs only go into the library."
+        new = self._new_entries(prop)
+        pl = prop.playlist
+        if pl.path is None:
+            return f"A **new playlist “{pl.name}”** is created with {len(new)} song(s)."
+        if not new:
+            return f"Everything is already in **{pl.name}**; the playlist doesn't change."
+        return f"**{len(new)}** song(s) are added to the end of **{pl.name}** ({pl.count} songs now)."
+
+    def _new_entries(self, prop: Proposal) -> list[str]:
+        if not prop.playlist:
+            return []
+        have = set()
+        if prop.playlist.path and os.path.exists(prop.playlist.path):
+            have = {norm_path(e.path) for e in read_playlist(prop.playlist.path).entries}
+        return [p for p in prop.final_paths() if norm_path(p) not in have]
+
+    # ------------------------------------------------------------- apply / cancel
+    def build_plan(self, prop: Proposal) -> Plan:
+        lib = self.rescan()
+        info_tracks = {norm_path(it.final_path): it.track for it in prop.items if it.final_path}
+
+        def info(p):
+            t = lib.track(p) or info_tracks.get(norm_path(p))
+            if not t:
+                return None
+            return t.duration, (f"{t.display_artist} - {t.title}" if t.display_artist else t.title)
+
+        if prop.playlist:
+            if prop.playlist.path:
+                if not os.path.exists(prop.playlist.path):
+                    raise dl.DownloadError(f"The playlist “{prop.playlist.name}” no longer exists.")
+                pl = load_editable(prop.playlist.path)
+            else:
+                existing, _ = self.find_playlist(prop.playlist.name)
+                if existing and existing.path:   # created meanwhile: add to it
+                    prop.playlist = existing
+                    pl = load_editable(existing.path)
+                else:
+                    pl = EditablePlaylist(name=prop.playlist.name, path=None, original_name=prop.playlist.name)
+            have = {norm_path(p) for p in pl.entries}
+            for p in prop.final_paths():
+                if norm_path(p) not in have:
+                    pl.entries.append(p); have.add(norm_path(p))
+            plan = plan_playlist_changes(self.root, [pl], self.playlists_dir, info, imports=prop.items)
+            plan.title = f"Discord: add {prop.title[:60]} to {pl.name}"
+        else:   # library only
+            plan = Plan(title=f"Discord: add {prop.title[:60]} to the library", root=self.root)
+            for it in prop.items:
+                if it.action == ADD and not it.in_library:
+                    plan.move(it.src, it.dst, "import", note="new song added to the library")
+                elif it.action == USE_EXISTING:
+                    plan.quarantine(it.src, note=f"already in the library as {os.path.relpath(it.existing, self.root)}")
+        plan.source = self.who
+        return plan
+
+    def apply(self, pid: str) -> tuple[str, Plan]:
+        with self._lock:
+            prop = self.proposals.get(pid)
+            if not isinstance(prop, Proposal) or prop.done:
+                raise dl.DownloadError("That request has expired or was already handled.")
+            plan = self.build_plan(prop)
+            if not plan.ops:
+                prop.done = True
+                self._drop_staging(prop)
+                return "", plan
+            jid = apply_plan(plan)
+            prop.done = True
+            self._drop_staging(prop)
+            self.rescan()
+            return jid, plan
+
+    def cancel(self, pid: str) -> None:
+        with self._lock:
+            prop = self.proposals.get(pid)
+            if prop and not prop.done:
+                prop.done = True
+                if isinstance(prop, Proposal):
+                    self._drop_staging(prop)
+
+    def _drop_staging(self, prop: Proposal):
+        sr = norm_path(self.staging_root())
+        if norm_path(prop.staging).startswith(sr + os.sep):
+            shutil.rmtree(long_path(prop.staging), ignore_errors=True)
+
+    # ------------------------------------------------------------- remove
+    def song_label(self, path: str) -> str:
+        t = self.library().track(path)
+        if t and t.title:
+            return f"{t.display_artist} - {t.title}" if t.display_artist else t.title
+        return os.path.splitext(os.path.basename(path))[0]
+
+    def _candidates(self, ref: PlaylistRef | None) -> list[str]:
+        if ref and ref.path:
+            seen, out = set(), []
+            for e in read_playlist(ref.path).entries:
+                if norm_path(e.path) not in seen:
+                    seen.add(norm_path(e.path)); out.append(e.path)
+            return out
+        return sorted((t.path for t in self.library().tracks.values()), key=lambda p: self.song_label(p).casefold())
+
+    def search_songs(self, query: str, ref: PlaylistRef | None = None, limit: int = 25) -> list[tuple[str, str]]:
+        """[(label, path)] of songs in the playlist (or the whole library) matching the text."""
+        key = norm_text(query or "")
+        out = []
+        for p in self._candidates(ref):
+            label = self.song_label(p)
+            if not key or key in norm_text(label) or key in norm_text(os.path.basename(p)):
+                out.append((label, p))
+                if len(out) >= limit:
+                    break
+        return out
+
+    def resolve_song(self, value: str, ref: PlaylistRef | None) -> tuple[str | None, list[tuple[str, str]]]:
+        """(path, close matches). value is a song_key() from autocomplete, or typed text."""
+        cands = self._candidates(ref)
+        if value.startswith("s:"):
+            for p in cands:
+                if song_key(p) == value:
+                    return p, []
+            return None, []
+        hits = self.search_songs(value, ref, limit=10)
+        exact = [h for h in hits if norm_text(h[0]) == norm_text(value)]
+        if len(exact) == 1 or len(hits) == 1:
+            return (exact or hits)[0][1], []
+        return None, hits
+
+    def playlists_containing(self, path: str) -> list[PlaylistRef]:
+        k = norm_path(path)
+        return [PlaylistRef(pf.name, pf.path, len(pf.entries)) for pf in self.library().playlist_files
+                if any(norm_path(e.path) == k for e in pf.entries)]
+
+    def prepare_removal(self, songs: list[str], playlist: PlaylistRef | None, from_library: bool) -> Removal:
+        if not playlist and not from_library:
+            raise dl.DownloadError("Choose a playlist, or choose to remove the song from the library.")
+        self.rescan()
+        if from_library:
+            missing = [p for p in songs if not os.path.exists(long_path(p))]
+            if missing:
+                raise dl.DownloadError(f"“{self.song_label(missing[0])}” isn't in the library any more "
+                                       "(the file is missing). Remove it from the playlist only.")
+        rid = "r" + _dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
+        rem = Removal(rid, list(songs), playlist, from_library)
+        for p in songs:
+            others = [r.name for r in self.playlists_containing(p)
+                      if not (playlist and playlist.path and norm_path(r.path) == norm_path(playlist.path))]
+            rem.also_in[norm_path(p)] = others
+        with self._lock:
+            self.proposals[rid] = rem
+        return rem
+
+    def describe_removal(self, rem: Removal) -> list[str]:
+        lines = []
+        for p in rem.songs:
+            lines.append(f"🎵 **{self.song_label(p)}**  `{os.path.relpath(p, self.root)}`")
+            others = rem.also_in.get(norm_path(p), [])
+            if rem.from_library and others:
+                lines.append(f"   also in: {', '.join(others[:10])}" + (" …" if len(others) > 10 else ""))
+        return lines
+
+    def removal_effect(self, rem: Removal) -> str:
+        bits = []
+        if rem.playlist:
+            bits.append(f"taken out of **{rem.playlist.name}**")
+        if rem.from_library:
+            n_other = len({n for p in rem.songs for n in rem.also_in.get(norm_path(p), [])})
+            if n_other:
+                bits.append(f"taken out of {n_other} other playlist(s)")
+            bits.append("the file is moved to the quarantine folder (not deleted; `/undo` brings it back)")
+        else:
+            bits.append("the song stays in your library")
+        return "The song is " + ", ".join(bits) + "."
+
+    def build_removal_plan(self, rem: Removal) -> Plan:
+        lib = self.rescan()
+        gone = {norm_path(p) for p in rem.songs}
+        targets: dict[str, str] = {}   # norm path of playlist file -> path
+        if rem.playlist and rem.playlist.path:
+            if not os.path.exists(rem.playlist.path):
+                raise dl.DownloadError(f"The playlist “{rem.playlist.name}” no longer exists.")
+            targets[norm_path(rem.playlist.path)] = rem.playlist.path
+        if rem.from_library:
+            for p in rem.songs:
+                for r in self.playlists_containing(p):
+                    targets[norm_path(r.path)] = r.path
+        edited = []
+        for path in targets.values():
+            pl = load_editable(path)
+            pl.entries = [e for e in pl.entries if norm_path(e) not in gone]
+            edited.append(pl)
+
+        def info(p):
+            t = lib.track(p)
+            return (t.duration, f"{t.display_artist} - {t.title}" if t.display_artist else t.title) if t else None
+
+        plan = plan_playlist_changes(self.root, edited, self.playlists_dir, info,
+                                     removals=rem.songs if rem.from_library else None)
+        names = ", ".join(self.song_label(p) for p in rem.songs)[:80]
+        where = []
+        if rem.playlist:
+            where.append(rem.playlist.name)
+        if rem.from_library:
+            where.append("the library")
+        plan.title = f"{'Discord' if self.who == 'discord' else 'App'}: remove {names} from {' and '.join(where)}"
+        plan.source = self.who
+        return plan
+
+    def apply_removal(self, rid: str) -> tuple[str, Plan]:
+        with self._lock:
+            rem = self.proposals.get(rid)
+            if not isinstance(rem, Removal) or rem.done:
+                raise dl.DownloadError("That request has expired or was already handled.")
+            plan = self.build_removal_plan(rem)
+            problems = plan.validate()
+            if problems:
+                raise dl.DownloadError("Not removed: " + "; ".join(problems[:3]))
+            rem.done = True
+            if not plan.ops:
+                return "", plan
+            jid = apply_plan(plan)
+            self.rescan()
+            return jid, plan
+
+    # ------------------------------------------------------------- undo
+    def last_batch(self, source: str | None = "discord") -> dict | None:
+        for m in list_journals(self.root):
+            if m.get("status") in ("applied", "partial") and (source is None or m.get("source") == source):
+                return m
+        return None
+
+    def undo(self, jid: str) -> list[str]:
+        with self._lock:
+            problems = undo_journal(self.root, jid, who="the Discord bot" if self.who == "discord" else "the desktop app")
+            self.rescan()
+            return problems
