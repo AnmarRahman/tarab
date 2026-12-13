@@ -848,6 +848,7 @@ class PlaylistsTab(QWidget):
         self._show_dirty()
 
     def refresh(self, lib, groups):
+        keep = self.cur.name if self.cur else None
         self.playlists = []
         self.imports: list[ImportItem] = []        # proposed, not saved yet
         self.pending_tracks: dict = {}              # norm(final path) -> Track, for display/#EXTINF
@@ -858,7 +859,8 @@ class PlaylistsTab(QWidget):
                     self.playlists.append(load_editable(pf.path))
                 except OSError:
                     pass
-        self._fill_list()
+        row = next((i for i, p in enumerate(self.playlists) if p.name == keep), None)
+        self._fill_list(row)
 
     @property
     def playlists_dir(self):
@@ -1047,6 +1049,7 @@ class PlaylistsTab(QWidget):
             QMessageBox.warning(self, "Not saved", str(e))
             return
         self._reload_saved()
+        self.main.note_own_change()
         self.main.show_undo(jid, what)
         self.main.jellyfin_autoscan(jellyfin_playlists_in(plan))
 
@@ -1454,6 +1457,8 @@ class MainWindow(QMainWindow):
         self._upd = _UpdateRelay(self)
         self._upd.result.connect(self._update_result)
         from PySide6.QtCore import QTimer
+        self._watch = QTimer(self); self._watch.timeout.connect(self._check_outside_changes)
+        self._watch.start(30000)
         QTimer.singleShot(1500, lambda: self.phone.start_with_app() and
                           self.statusBar().showMessage("Started the Discord bot.", 6000))
         from . import updater
@@ -1570,18 +1575,23 @@ class MainWindow(QMainWindow):
             pt._import_folder()
 
     # background runner ------------------------------------------------------
-    def run_bg(self, fn, *args, on_done=None, moves_files: bool = False, moved: dict | None = None):
-        """Run fn in the background. moves_files: let the player release the song it has open first."""
+    def run_bg(self, fn, *args, on_done=None, moves_files: bool = False, moved: dict | None = None,
+               quiet: bool = False):
+        """Run fn in the background. moves_files: let the player release the song it has open first.
+        quiet: don't lock the window or show progress (automatic refresh)."""
         if moves_files:
             self.player_bar.release()
-        self.body.setEnabled(False)
-        self.progress.show(); self.progress.setRange(0, 0)
+        if not quiet:
+            self.body.setEnabled(False)
+            self.progress.show(); self.progress.setRange(0, 0)
         th = QThread(self)
         w = _Worker(fn, *args)
         w.moveToThread(th)
         th.started.connect(w.run)
 
         def prog(i, n, msg):
+            if quiet:
+                return
             self.progress.setRange(0, max(n, 1)); self.progress.setValue(i)
             self.statusBar().showMessage(msg)
 
@@ -1589,18 +1599,22 @@ class MainWindow(QMainWindow):
             th.quit(); th.wait()
             self._threads.remove((th, w, relay))
             relay.deleteLater()
-            self.body.setEnabled(True); self.progress.hide()
+            if not quiet:
+                self.body.setEnabled(True); self.progress.hide()
             if moves_files:
                 self.player_bar.resume_after_release(moved)
 
         def ok(res):
             finish()
-            self.statusBar().showMessage("Ready", 4000)
+            if not quiet:
+                self.statusBar().showMessage("Ready", 4000)
             if on_done:
                 on_done(res)
 
         def bad(msg):
             finish()
+            if quiet:
+                return
             QMessageBox.critical(self, "Something went wrong", msg[:3000])
             if self.lib:
                 self.rescan()
@@ -1694,8 +1708,54 @@ class MainWindow(QMainWindow):
         if self.lib:
             self.run_bg(scan, self.lib.root, on_done=self._scanned)
 
+    # changes made elsewhere (the Discord bot, Tarab on another PC) ----------------
+    def _journal_sig(self):
+        """A fingerprint of the undo log: every applied change (from any Tarab or the bot) adds to it."""
+        if not self.lib:
+            return None
+        d = ops.journal_dir(self.lib.root)
+        try:
+            names = sorted(e.name for e in os.scandir(d) if e.name.endswith(".meta.json"))
+        except OSError:
+            return None
+        if not names:
+            return (0, "", 0)
+        try:
+            mt = os.stat(os.path.join(d, names[-1])).st_mtime_ns
+        except OSError:
+            mt = 0
+        return (len(names), names[-1], mt)
+
+    def note_own_change(self):
+        """This window just changed the library itself: don't treat it as an outside change."""
+        self._seen_sig = self._journal_sig()
+
+    def _check_outside_changes(self):
+        if not self.lib or not self.body.isEnabled() or getattr(self, "_quiet_scan", False):
+            return
+        sig = self._journal_sig()
+        if sig is None or sig == getattr(self, "_seen_sig", None):
+            return
+        pt = self.playlists
+        if any(pl.dirty for pl in pt.playlists) or pt.imports or pt.removals:
+            return          # you're in the middle of an edit: refresh later
+        self._seen_sig = sig
+        self._quiet_scan = True
+
+        def done(lib):
+            self._quiet_scan = False
+            self._scanned(lib)
+            self.statusBar().showMessage("Updated: your music changed elsewhere (e.g. from Discord).", 6000)
+
+        def work(progress=None):
+            return scan(self.lib.root)
+        self.run_bg(work, on_done=done, quiet=True)
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(120000, lambda: setattr(self, "_quiet_scan", False))   # never stay stuck
+
     def _scanned(self, lib: Library):
         self.lib = lib
+        self._seen_sig = self._journal_sig()
         self.groups = find_duplicates(lib.tracks)
         load_decisions(lib.root, self.groups)
         self.overview.refresh(lib, self.groups)
