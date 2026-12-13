@@ -373,6 +373,33 @@ class DiscordCardTests(unittest.TestCase):
         self.assertEqual(last["embed"].footer.text, "Done · /undo reverses it")
 
 
+class PlaylistOrderTests(unittest.TestCase):
+    """A YouTube playlist becomes a Tarab playlist in the same order, songs you already had included."""
+    setUp = ServiceTests.setUp
+    tearDown = ServiceTests.tearDown
+    _probe = ServiceTests._probe
+    _download = ServiceTests._download
+    _svc = ServiceTests._svc
+
+    def test_order_follows_the_youtube_playlist(self):
+        svc = self._svc()
+        self.fake_videos = {"BBBBBBBBBBB": {"title": "Second", "artist": "Band B"}}
+        first = svc.prepare("https://www.youtube.com/watch?v=BBBBBBBBBBB", None)   # already in the library…
+        svc.apply(first.id)
+        self.fake_videos = {"AAAAAAAAAAA": {"title": "First", "artist": "Band A"},
+                            "BBBBBBBBBBB": {"title": "Second", "artist": "Band B"},
+                            "CCCCCCCCCCC": {"title": "Third", "artist": "Band C"}}
+        prop = svc.prepare("https://www.youtube.com/playlist?list=PLabc", None)     # …now in the middle
+        self.assertEqual(len(prop.have), 1)
+        names = [os.path.basename(p) for p in prop.final_paths()]
+        self.assertEqual(names, ["First.m4a", "Second.m4a", "Third.m4a"])
+        prop.playlist = svc.new_playlist_ref("Ordered")
+        svc.apply(prop.id)
+        pl = os.path.join(self.root, "Playlists", "Ordered.m3u8")
+        self.assertEqual([os.path.basename(e.path) for e in read_playlist(pl).entries],
+                         ["First.m4a", "Second.m4a", "Third.m4a"])
+
+
 class PlaylistCreationTests(unittest.TestCase):
     setUp = ServiceTests.setUp
     tearDown = ServiceTests.tearDown
@@ -392,6 +419,7 @@ class PlaylistCreationTests(unittest.TestCase):
                             "BBBBBBBBBBB": {"title": "Second Song", "artist": "Band B"}}
         prop = svc.prepare("https://www.youtube.com/playlist?list=PLabc", None)
         self.assertEqual(svc.suggested_playlist_name(prop), "My playlist")
+        self.assertEqual([os.path.basename(p) for p in prop.final_paths()][:2] and len(prop.final_paths()), 2)
         prop.playlist = svc.new_playlist_ref(svc.suggested_playlist_name(prop))
         jid2, plan = svc.apply(prop.id)
         target = os.path.join(self.root, "Playlists", "My playlist.m3u8")

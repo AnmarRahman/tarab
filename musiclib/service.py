@@ -53,12 +53,25 @@ class Proposal:
     have: list[tuple[str, str]] = field(default_factory=list)  # (video title, library path) not downloaded
     failed: list[str] = field(default_factory=list)
     skipped_over_limit: bool = False
+    order: list[str] = field(default_factory=list)              # video ids in the YouTube playlist's order
+    have_ids: dict[str, str] = field(default_factory=dict)      # video id -> library path (not downloaded)
+    item_ids: dict[str, str] = field(default_factory=dict)      # norm(downloaded file) -> video id
     created: float = field(default_factory=time.time)
     done: bool = False
 
     def final_paths(self) -> list[str]:
+        """Where each song ends up, in the order of the YouTube playlist (songs you already had included)."""
+        by_vid: dict[str, str] = {}
+        for vid, p in self.have_ids.items():
+            by_vid[vid] = p
+        for it in self.items:
+            vid = self.item_ids.get(norm_path(it.src))
+            if vid and it.final_path:
+                by_vid.setdefault(vid, it.final_path)
+        ordered = [by_vid[v] for v in self.order if v in by_vid]
+        rest = [it.final_path for it in self.items] + [p for _, p in self.have]   # anything not matched above
         out, seen = [], set()
-        for p in [it.final_path for it in self.items] + [p for _, p in self.have]:
+        for p in ordered + rest:
             if p and norm_path(p) not in seen:
                 seen.add(norm_path(p)); out.append(p)
         return out
@@ -193,15 +206,18 @@ class MusicService:
         staging = os.path.join(self.staging_root(), pid)
         ensure_app_dir(self.root)
         prop = Proposal(pid, link, pr.title, staging, playlist, skipped_over_limit=pr.truncated)
+        prop.order = [e.id for e in pr.entries]
         todo = []
         for e in pr.entries:
             if e.id in by_vid:
                 prop.have.append((e.title, by_vid[e.id]))
+                prop.have_ids[e.id] = by_vid[e.id]
             else:
                 todo.append(e)
         if todo:
             files, errors = dl.download([e.url for e in todo], staging, tools, progress=say)
             prop.failed = errors
+            prop.item_ids = {norm_path(f.path): f.video_id for f in files}
             if files:
                 say("Checking for songs you already have…")
                 prop.items = analyse_imports(lib, [f.path for f in files], library_dir=self.library_dir)
