@@ -508,6 +508,35 @@ class JellyfinTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class SearchTests(unittest.TestCase):
+    def test_best_music_match_first_then_videos_without_duplicates(self):
+        import json as _json
+        tools = dl.Tools("yt-dlp.exe", "ffmpeg.exe", "deno", "deno.exe")
+
+        def fake_run(args, timeout=None, on_line=None):
+            url = args[-1]
+            if url.startswith("https://music.youtube.com/search"):
+                self.assertIn("q=tems+higher", url)
+                return 0, _json.dumps({"entries": [{"id": "AAAAAAAAAAA", "title": "Higher"},
+                                                   {"id": "BBBBBBBBBBB", "title": "Higher (remix)"}]}), ""
+            self.assertEqual(url, "ytsearch5:tems higher")
+            return 0, _json.dumps({"entries": [
+                {"id": "AAAAAAAAAAA", "title": "Tems - Higher", "channel": "Tems", "duration": 196},
+                {"id": "CCCCCCCCCCC", "title": "Tems - Higher (Lyrics)", "channel": "lyrics", "duration": 197}]}), ""
+
+        def fake_probe(link, t, timeout=120):
+            return dl.Probe("Higher", "video", [dl.Entry(link.video_id, "Higher", "Tems", 196.0, link.url)])
+        with mock.patch.object(dl, "_run", fake_run), mock.patch.object(dl, "probe", fake_probe):
+            res = dl.search("  tems   higher ", tools)
+        self.assertEqual([r.id for r in res], ["AAAAAAAAAAA", "CCCCCCCCCCC"])     # same video not listed twice
+        self.assertEqual(res[0].source, "YouTube Music")
+        self.assertEqual(res[0].url, "https://music.youtube.com/watch?v=AAAAAAAAAAA")
+        self.assertEqual(res[0].label(), "Higher — Tems  (3:16)")
+        self.assertEqual(dl.parse_link(res[0].url).video_id, "AAAAAAAAAAA")       # feeds the normal download
+        with self.assertRaises(dl.DownloadError):
+            dl.search("   ", tools)
+
+
 class CleanEnvTests(unittest.TestCase):
     def test_new_copies_get_their_own_temp_folder(self):
         from musiclib import updater
@@ -542,7 +571,7 @@ class BotWiringTests(unittest.TestCase):
                     await b.close()
                     return names, why
                 names, why = asyncio.run(build())
-                self.assertEqual(names, ["add", "link", "newplaylist", "playlists", "remove", "scan", "show", "status", "undo", "update"])
+                self.assertEqual(names, ["add", "link", "newplaylist", "playlists", "remove", "scan", "search", "show", "status", "undo", "update"])
                 self.assertIn("owner", why[0])
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

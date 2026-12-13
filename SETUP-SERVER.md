@@ -65,6 +65,10 @@ share one bot login: each one's slash commands would erase the other's.
 
 In `#music`:
 
+- **Type a song name** (add the artist for a better match), e.g. `tems higher`, or use
+  `/search query:… playlist:…`. The bot lists the best YouTube Music match first (🎵, clean tags), then
+  more YouTube results (▶). Pick one from the menu and it continues like a pasted link.
+
 - **Paste a link**, optionally with a playlist name after it:
   `https://music.youtube.com/watch?v=… gym mix`
   The bot downloads the song, checks it against your library, and replies with what will happen.

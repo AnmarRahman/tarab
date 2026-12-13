@@ -272,6 +272,67 @@ class RemoveView(discord.ui.View):
                 pass
 
 
+class SearchView(discord.ui.View):
+    """Search results: pick one to download it (then the normal card: playlist, Add)."""
+
+    def __init__(self, bot: "MusicBot", query: str, results: list, playlist: str):
+        super().__init__(timeout=3600)
+        self.bot, self.query, self.results, self.playlist = bot, query, results, playlist
+        self.message: discord.Message | None = None
+        opts = []
+        for i, r in enumerate(results):
+            title = r.title + (f" — {r.artist}" if r.artist else "")
+            desc = r.source + (f" · {dl.fmt_secs(r.duration)}" if r.duration else "") + \
+                (" · best match" if i == 0 and r.source == "YouTube Music" else "")
+            opts.append(discord.SelectOption(label=title[:100], value=str(i), description=desc[:100],
+                                             emoji="🎵" if r.source == "YouTube Music" else "▶️"))
+        self.pick = discord.ui.Select(placeholder="Choose the song to download…", options=opts, row=0)
+        self.pick.callback = self._picked
+        self.add_item(self.pick)
+        cancel = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary, emoji="✖️", row=1)
+        cancel.callback = self._cancel
+        self.add_item(cancel)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.bot.cfg.get("owner_id"):
+            await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
+            return False
+        return True
+
+    def embed(self) -> discord.Embed:
+        lines = []
+        for i, r in enumerate(self.results, 1):
+            extra = " · " + dl.fmt_secs(r.duration) if r.duration else ""
+            tag = "🎵 **YouTube Music**" if r.source == "YouTube Music" else "▶️ YouTube"
+            lines.append(f"**{i}.** [{r.title[:80]}]({r.url})" + (f" — {r.artist[:40]}" if r.artist else "") +
+                         f"\n   {tag}{extra}")
+        e = discord.Embed(title=f"🔍 {self.query[:200]}", description="\n".join(lines)[:3900], color=COLOR)
+        e.set_footer(text="🎵 YouTube Music results download with clean title/artist/album tags."
+                     + (f"  Playlist: {self.playlist}" if self.playlist else ""))
+        return e
+
+    async def _picked(self, interaction: discord.Interaction):
+        r = self.results[int(self.pick.values[0])]
+        for c in self.children:
+            c.disabled = True
+        self.stop()
+        await interaction.response.edit_message(content=f"✅ Picked: **{r.title}**" +
+                                                (f" — {r.artist}" if r.artist else ""), view=None)
+        status = await interaction.channel.send("⏳ Looking the song up…")
+        await self.bot.run_add(r.url, self.playlist, status)
+
+    async def _cancel(self, interaction: discord.Interaction):
+        self.stop()
+        await interaction.response.edit_message(content="✖️ Search cancelled.", embed=self.embed(), view=None)
+
+    async def on_timeout(self):
+        if self.message:
+            try:
+                await self.message.edit(view=None)
+            except discord.HTTPException:
+                pass
+
+
 class UndoView(discord.ui.View):
     def __init__(self, bot: "MusicBot", batch: dict):
         super().__init__(timeout=600)
@@ -363,11 +424,32 @@ class MusicBot(discord.Client):
             text = text.replace(f"<@{self.user.id}>", "").replace(f"<@!{self.user.id}>", "")
         link = dl.parse_link(text)
         if not link:
-            if "http" in text and (self.message_content or (self.user and self.user.mentioned_in(message))):
-                await message.reply("I only take YouTube and YouTube Music links.", mention_author=False)
+            if "http" in text:
+                if self.message_content or (self.user and self.user.mentioned_in(message)):
+                    await message.reply("I only take YouTube and YouTube Music links.", mention_author=False)
+                return
+            query = " ".join(text.split())
+            if len(query) >= 2 and not query.startswith(("/", "!")):   # a song name: search for it
+                await self.run_search(query, "", message.channel)
             return
         status = await message.reply("⏳ Looking the link up…", mention_author=False)
         await self.run_add(text, link.rest, status)
+
+    async def run_search(self, query: str, playlist: str, channel):
+        status = await channel.send(f"🔍 Searching for **{query[:200]}**…")
+        try:
+            tools = await asyncio.to_thread(self.service.tools)
+            if not tools.ok:
+                return await status.edit(content="⚠️ This PC is missing: " + "; ".join(tools.missing()))
+            results = await asyncio.to_thread(dl.search, query, tools)
+        except dl.DownloadError as e:
+            return await status.edit(content=f"⚠️ {str(e)[:1800]}")
+        except Exception as e:
+            log.exception("search failed")
+            return await status.edit(content=f"⚠️ Search failed: {type(e).__name__}: {str(e)[:1500]}")
+        view = SearchView(self, query, results, playlist)
+        await status.edit(content="Pick the right one below:", embed=view.embed(), view=view)
+        view.message = status
 
     async def run_add(self, text: str, playlist_name: str, status: discord.Message | discord.WebhookMessage):
         svc = self.service
@@ -439,8 +521,9 @@ def register_commands(bot: MusicBot):
             return await interaction.response.send_message("Only the owner can move the bot.", ephemeral=True)
         bot.cfg.update(botconfig.update(channel_id=interaction.channel_id, owner_id=interaction.user.id))
         await interaction.response.send_message(
-            "🎵 This is now the music channel. Paste a YouTube or YouTube Music link here (a song or a whole "
-            "playlist, optionally followed by a playlist name), or use `/add`. Also: `/newplaylist`, "
+            "🎵 This is now the music channel. Type a song name to search for it, or paste a YouTube or YouTube "
+            "Music link (a song or a whole playlist, optionally followed by a playlist name). Or use `/search` "
+            "and `/add`. Also: `/newplaylist`, "
             "`/remove`, `/playlists`, `/show`, `/scan`, `/undo`, `/update`.")
 
     @tree.command(name="add", description="Download a YouTube / YouTube Music song or playlist into your library")
@@ -532,6 +615,16 @@ def register_commands(bot: MusicBot):
                 return
             await asyncio.sleep(5)
         await status.edit(content=f"🔄 Jellyfin is still scanning {what}; check its dashboard for progress.")
+
+    @tree.command(name="search", description="Search YouTube Music / YouTube by song name, then pick one to download")
+    @app_commands.describe(query="Song name (add the artist for a better match)",
+                           playlist="Playlist to add it to (optional; you can also choose after the download)")
+    @app_commands.autocomplete(playlist=playlist_autocomplete)
+    async def search_cmd(interaction: discord.Interaction, query: str, playlist: str | None = None):
+        if await deny(interaction):
+            return
+        await interaction.response.send_message(f"🔍 {query}" + (f"  →  {playlist}" if playlist else ""))
+        await bot.run_search(query, playlist or "", interaction.channel)
 
     @tree.command(name="playlists", description="List your playlists")
     async def playlists_cmd(interaction: discord.Interaction):

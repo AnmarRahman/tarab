@@ -206,6 +206,7 @@ This is recommended because the files can still be recovered from the Recycle Bi
 
 ## Downloading from YouTube, and the Discord bot (phone control)
 
+- **Search by name:** type a song name instead of a link (in the app's download box, or in Discord as a message or `/search`). The best YouTube Music match comes first, then more YouTube results; pick one.
 - **On the PC:** in the sidebar (or on a playlist's page), click **Download from YouTube…** and paste a YouTube or YouTube
   Music link (a song, an album or a whole playlist). After the download, choose where the songs go:
   a new playlist (named after the YouTube playlist by default), an existing one, or just the library.

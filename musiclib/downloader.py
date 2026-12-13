@@ -251,6 +251,90 @@ def probe(link: Link, tools: Tools, timeout: float = 120) -> Probe:
     return Probe(e.title, "video", [e])
 
 
+# ---------------------------------------------------------------- search
+@dataclass
+class SearchResult:
+    id: str
+    title: str
+    artist: str
+    duration: float
+    url: str
+    album: str = ""
+    source: str = "YouTube"       # "YouTube Music" (proper track, clean tags) or "YouTube" (a video)
+
+    def label(self) -> str:
+        bits = [self.title]
+        if self.artist:
+            bits.append(self.artist)
+        if self.album and self.album != self.title:
+            bits.append(self.album)
+        return " — ".join(bits) + (f"  ({fmt_secs(self.duration)})" if self.duration else "")
+
+
+def fmt_secs(sec: float) -> str:
+    s = int(sec or 0)
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+
+
+def search(query: str, tools: Tools, limit: int = 5, timeout: float = 90) -> list[SearchResult]:
+    """Find songs by name: the best YouTube Music match (with artist, album and length), then more
+    YouTube results. Only the first match is looked up in detail: asking YouTube for many full details
+    at once triggers its 'sign in to confirm you're not a bot' check."""
+    query = " ".join((query or "").split())
+    if not query:
+        raise DownloadError("Type the name of a song (and the artist, for a better match).")
+    if not tools.ytdlp:
+        raise DownloadError("yt-dlp is not installed.")
+    import threading
+    import urllib.parse
+    out_music: list[SearchResult] = []
+    out_video: list[SearchResult] = []
+    errors: list[str] = []
+
+    def music():
+        url = "https://music.youtube.com/search?q=" + urllib.parse.quote_plus(query) + "#songs"
+        code, out, err = _run(_base_args(tools) + ["-J", "--flat-playlist", "--playlist-items", "1:3", "--", url],
+                              timeout=timeout)
+        if code != 0 or not out.strip():
+            errors.append(_explain(err)); return
+        ents = [e for e in (json.loads(out).get("entries") or []) if e and e.get("id")]
+        if not ents:
+            return
+        top = ents[0]
+        try:   # one detailed lookup: artist, album, length
+            pr = probe(Link(f"https://music.youtube.com/watch?v={top['id']}", "video", top["id"]), tools, timeout)
+            e = pr.entries[0]
+            out_music.append(SearchResult(top["id"], e.title, e.artist, e.duration,
+                                          f"https://music.youtube.com/watch?v={top['id']}", "", "YouTube Music"))
+        except DownloadError:
+            out_music.append(SearchResult(top["id"], top.get("title") or top["id"], "", 0,
+                                          f"https://music.youtube.com/watch?v={top['id']}", "", "YouTube Music"))
+
+    def videos():
+        code, out, err = _run(_base_args(tools) + ["-J", "--flat-playlist", "--", f"ytsearch{limit}:{query}"],
+                              timeout=timeout)
+        if code != 0 or not out.strip():
+            errors.append(_explain(err)); return
+        for e in json.loads(out).get("entries") or []:
+            if e and e.get("id"):
+                out_video.append(SearchResult(e["id"], e.get("title") or e["id"],
+                                              e.get("channel") or e.get("uploader") or "", float(e.get("duration") or 0),
+                                              f"https://www.youtube.com/watch?v={e['id']}"))
+
+    ts = [threading.Thread(target=music, daemon=True), threading.Thread(target=videos, daemon=True)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout + 30)
+    results, seen = [], set()
+    for r in out_music + out_video:
+        if r.id not in seen:
+            seen.add(r.id); results.append(r)
+    if not results:
+        raise DownloadError(errors[0] if errors else f"Nothing found for “{query}”.")
+    return results[:limit]
+
+
 # ---------------------------------------------------------------- download
 _CLUTTER = re.compile(
     r"\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|lyric(?:s)?\s*video|visuali[sz]er)|"

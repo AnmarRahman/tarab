@@ -328,7 +328,8 @@ class YouTubeDialog(QDialog):
         self.setWindowTitle("Download from YouTube")
         self.resize(640, 160)
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel("YouTube or YouTube Music link: a song, an album or a whole playlist:"))
+        lay.addWidget(QLabel("A song name to search for (add the artist for a better match), or a YouTube / "
+                             "YouTube Music link (a song, an album or a whole playlist):"))
         self.link = QLineEdit(); lay.addWidget(self.link)
         cb = QGuiApplication.clipboard().text()
         if dl.parse_link(cb):
@@ -339,15 +340,50 @@ class YouTubeDialog(QDialog):
         note.setWordWrap(True); note.setStyleSheet("color:#666")
         lay.addWidget(note)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        bb.button(QDialogButtonBox.Ok).setText("Download")
+        bb.button(QDialogButtonBox.Ok).setText("Search / Download")
         bb.accepted.connect(self._ok); bb.rejected.connect(self.reject)
         lay.addWidget(bb)
 
     def _ok(self):
-        if not dl.parse_link(self.link.text()):
+        t = self.link.text().strip()
+        if not t:
+            return
+        if "http" in t and not dl.parse_link(t):
             QMessageBox.warning(self, "Link", "That isn't a YouTube or YouTube Music link.")
             return
         self.accept()
+
+
+class ResultsDialog(QDialog):
+    """Search results: pick the song to download."""
+
+    def __init__(self, main, query: str, results: list):
+        super().__init__(main)
+        from PySide6.QtWidgets import QListWidget, QListWidgetItem
+        self.setWindowTitle(f"Search: {query}")
+        self.resize(720, 380)
+        self.results = results
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("Pick the song to download. 🎵 YouTube Music results get clean title, artist and "
+                             "album tags; ▶ YouTube results are videos."))
+        self.list = QListWidget()
+        for i, r in enumerate(results):
+            mark = "🎵" if r.source == "YouTube Music" else "▶"
+            best = "   ★ best match" if i == 0 and r.source == "YouTube Music" else ""
+            it = QListWidgetItem(f"{mark}  {r.label()}{best}")
+            it.setToolTip(r.url)
+            self.list.addItem(it)
+        self.list.setCurrentRow(0)
+        self.list.itemDoubleClicked.connect(lambda _: self.accept())
+        lay.addWidget(self.list, 1)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("Download this one")
+        bb.accepted.connect(self.accept); bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def chosen(self):
+        i = self.list.currentRow()
+        return self.results[i] if 0 <= i < len(self.results) else None
 
 
 class WhereDialog(QDialog):
@@ -419,7 +455,25 @@ def download_from_youtube(main, current_playlist: str | None, has_unsaved: bool)
     d = YouTubeDialog(main)
     if d.exec() != QDialog.Accepted:
         return
-    text = d.link.text()
+    text = d.link.text().strip()
+    if not dl.parse_link(text):   # a song name: search, let the user pick, then continue with its link
+        query = text
+
+        def find(progress=None):
+            if progress:
+                progress(0, 0, f"Searching for “{query}”…")
+            return dl.search(query, tools)
+
+        def found(results):
+            r = ResultsDialog(main, query, results)
+            if r.exec() == QDialog.Accepted and r.chosen():
+                _download(main, svc, r.chosen().url, current_playlist)
+        main.run_bg(find, on_done=found)
+        return
+    _download(main, svc, text, current_playlist)
+
+
+def _download(main, svc, text: str, current_playlist: str | None):
 
     def work(progress=None):
         return svc.prepare(text, None, (lambda m: progress(0, 0, m)) if progress else None)
