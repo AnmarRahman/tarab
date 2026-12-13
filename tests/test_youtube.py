@@ -328,6 +328,51 @@ class TidyAndMergeTests(unittest.TestCase):
         self.assertEqual(ops.undo_journal(self.root, jid), [])
 
 
+class DiscordCardTests(unittest.TestCase):
+    """After Add, the card says what happened (not 'what happens when you press Add')."""
+    setUp = ServiceTests.setUp
+    tearDown = ServiceTests.tearDown
+    _probe = ServiceTests._probe
+    _download = ServiceTests._download
+    _svc = ServiceTests._svc
+
+    def test_card_after_add_shows_result_and_no_backup_counted(self):
+        from musiclib.bot import MusicBot, ProposalView
+        self.fake_videos = {"AAAAAAAAAAA": {"title": "Brand New", "artist": "New Band"}}
+        root = self.root
+
+        class Resp:
+            async def defer(self):
+                pass
+
+        class Inter:
+            def __init__(self):
+                self.response, self.edits = Resp(), []
+
+            async def edit_original_response(self, **k):
+                self.edits.append(k)
+
+        async def go():
+            b = MusicBot({"library_root": root, "owner_id": 1, "channel_id": 2}, True)
+            b.service = self._svc()
+            b.jellyfin_after_change = lambda: asyncio.sleep(0, result="")
+            prop = b.service.prepare("https://www.youtube.com/watch?v=AAAAAAAAAAA", None)
+            prop.playlist, _ = b.service.find_playlist("Chill")
+            v = ProposalView(b, prop)
+            before = v.embed().fields[-1].name
+            it = Inter()
+            await v._add(it)
+            await b.close()
+            return before, it.edits[-1]
+        before, last = asyncio.run(go())
+        self.assertEqual(before, "What happens when you press Add")
+        self.assertNotIn("quarantine", last["content"])                 # the playlist backup isn't reported
+        result = last["embed"].fields[-1]
+        self.assertEqual(result.name, "Result")
+        self.assertRegex(result.value, r"Added to \*\*Chill\*\* \(now \d+ songs\)")
+        self.assertEqual(last["embed"].footer.text, "Done · /undo reverses it")
+
+
 class PlaylistCreationTests(unittest.TestCase):
     setUp = ServiceTests.setUp
     tearDown = ServiceTests.tearDown

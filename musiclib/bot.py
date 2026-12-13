@@ -58,6 +58,7 @@ class ProposalView(discord.ui.View):
         super().__init__(timeout=VIEW_TIMEOUT)
         self.bot, self.prop = bot, prop
         self.message: discord.Message | None = None
+        self.result: str | None = None      # set once Add or Cancel was pressed
         pls = bot.service.playlists()
         # put close matches (for a typed name that matched several) first
         if close:
@@ -100,6 +101,10 @@ class ProposalView(discord.ui.View):
         target = p.playlist.name + (" (new)" if p.playlist and p.playlist.path is None else "") if p.playlist \
             else "— library only —"
         e.add_field(name="Playlist", value=target[:1000], inline=False)
+        if self.result:
+            e.add_field(name="Result", value=self.result[:1000], inline=False)
+            e.set_footer(text="Done · /undo reverses it" if self.result.startswith("✅") else "Nothing was changed.")
+            return e
         e.add_field(name="What happens when you press Add", value=self.bot.service.playlist_effect(p)[:1000],
                     inline=False)
         e.set_footer(text="Nothing has changed yet. Pick another playlist below if you like.")
@@ -160,17 +165,24 @@ class ProposalView(discord.ui.View):
         p = self.prop
         if not jid:
             msg = "Nothing to change: it was all there already."
+            self.result = "Nothing changed: it was all there already."
         else:
-            c = plan.counts()
+            dupes = sum(1 for o in plan.ops if o.category == "quarantine" and o.note.startswith("already in the library"))
             bits = []
             if p.n_new:
                 bits.append(f"{p.n_new} new song(s) in the library")
             if p.playlist:
                 bits.append(f"playlist **{p.playlist.name}** updated")
-            if c.get("quarantine"):
-                bits.append(f"{c['quarantine']} file(s) set aside in quarantine")
+            if dupes:
+                bits.append(f"{dupes} duplicate download(s) set aside (you already had them)")
             msg = "✅ Done: " + ", ".join(bits) + "." + await self.bot.jellyfin_after_change() + \
                   "\nChanged your mind? `/undo`"
+            if p.playlist:
+                ref, _ = self.bot.service.find_playlist(p.playlist.name)
+                n = f" (now {ref.count} songs)" if ref else ""
+                self.result = f"✅ Added to **{p.playlist.name}**{n}."
+            else:
+                self.result = "✅ Added to your library (no playlist)."
         await interaction.edit_original_response(content=msg, embed=self.embed(), view=None)
 
     def _retry_view(self):
@@ -187,6 +199,7 @@ class ProposalView(discord.ui.View):
 
     async def _cancel(self, interaction: discord.Interaction):
         self.bot.service.cancel(self.prop.id)
+        self.result = "✖️ Cancelled: nothing was added and the download was thrown away."
         self._finish()
         await interaction.response.edit_message(content="✖️ Cancelled. Nothing was changed and the download "
                                                         "was thrown away.", embed=self.embed(), view=None)
@@ -223,6 +236,10 @@ class RemoveView(discord.ui.View):
             where.append("your library")
         e = discord.Embed(title=f"Remove from {' and '.join(where)}"[:250], color=0xE5534B,
                           description="\n".join(self.bot.service.describe_removal(r))[:3900])
+        if getattr(self, "result", None):
+            e.add_field(name="Result", value=self.result[:1000], inline=False)
+            e.set_footer(text="Done · /undo reverses it" if self.result.startswith("🗑️") else "Nothing was changed.")
+            return e
         e.add_field(name="What happens when you press Remove", value=self.bot.service.removal_effect(r)[:1000],
                     inline=False)
         e.set_footer(text="Nothing has changed yet.")
@@ -251,7 +268,11 @@ class RemoveView(discord.ui.View):
             return
         if not jid:
             msg = "Nothing to change: it wasn't there any more."
+            self.result = "Nothing changed: it wasn't there any more."
         else:
+            r = self.rem
+            self.result = "🗑️ Removed" + (f" from **{r.playlist.name}**" if r.playlist else "") + \
+                (" and from your library (the file is in quarantine)" if r.from_library else "") + "."
             msg = "🗑️ Done." + (" The file is in the quarantine folder." if self.rem.from_library else "") + \
                   await self.bot.jellyfin_after_change() + "\nChanged your mind? `/undo`"
         await interaction.edit_original_response(content=msg, embed=self.embed(), view=None)
@@ -260,6 +281,7 @@ class RemoveView(discord.ui.View):
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.bot.service.cancel(self.rem.id)
         self._finish()
+        self.result = "✖️ Cancelled: nothing was changed."
         await interaction.response.edit_message(content="✖️ Cancelled. Nothing was changed.", embed=self.embed(),
                                                 view=None)
 
