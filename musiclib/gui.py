@@ -22,6 +22,7 @@ from .importer import ADD, SKIP, USE_EXISTING, USE_EXISTING_KEEP, ImportItem, an
 from .playlists import EditablePlaylist, load_editable, plan_playlist_changes
 from .scanner import Library, scan
 from .tags import read_cover
+from .flowlayout import FlowLayout
 from .util import fmt_duration, human_size, long_path, norm_path
 
 APP_NAME = "Tarab"
@@ -231,7 +232,7 @@ class DuplicatesTab(QWidget):
         self.groups: list[DupGroup] = []
         self.current: DupGroup | None = None
         lay = QVBoxLayout(self)
-        top = QHBoxLayout()
+        top = FlowLayout()
         top.addWidget(QLabel("Show:"))
         self.filter = QComboBox(); self.filter.addItems(["Undecided", "All", "Decided"])
         self.filter.currentTextChanged.connect(self.refresh_list)
@@ -465,26 +466,31 @@ class ConsolidateTab(QWidget):
         lay.addWidget(intro)
         box = QGroupBox("Where should the kept songs live?")
         bl = QVBoxLayout(box)
-        self.move = QRadioButton("Move them into Library\\Artist\\Album\\NN - Title.ext (recommended)")
-        self.keep = QRadioButton("Leave them where they are (only remove duplicates and write playlists)")
+        self.move = QRadioButton("Move them into Library\\Artist\\Album\\ (recommended)")
+        self.move.setToolTip("Library\\Artist\\Album\\NN - Title.ext")
+        self.keep = QRadioButton("Leave them where they are")
+        self.keep.setToolTip("Only remove duplicates and write playlists")
         self.move.setChecked(True)
         bl.addWidget(self.move); bl.addWidget(self.keep)
         lay.addWidget(box)
-        self.retire = QCheckBox("Move the old .m3u file of each converted folder to quarantine (avoids duplicate playlists in Jellyfin)")
+        self.retire = QCheckBox("Quarantine each converted folder's old .m3u")
+        self.retire.setToolTip("Avoids the same playlist showing twice in Jellyfin")
         self.retire.setChecked(True)
         self.rmdirs = QCheckBox("Remove playlist folders that end up empty")
         self.rmdirs.setChecked(True)
-        self.cover = QCheckBox("Use an image found in a playlist folder (cover.jpg, folder.jpg…) as that playlist's cover")
+        self.cover = QCheckBox("Use a folder's cover image as the playlist cover")
+        self.cover.setToolTip("cover.jpg, folder.jpg… found in a playlist folder")
         self.cover.setChecked(True)
-        self.tidy = QCheckBox("Move playlist files that sit outside Playlists\\ into it (a playlist with the same "
-                              "name is merged, never replaced)")
+        self.tidy = QCheckBox("Move stray playlist files into Playlists\\")
+        self.tidy.setToolTip("Playlist files outside Playlists\\ are moved in; one with the same name is merged, "
+                             "never replaced")
         self.tidy.setChecked(True)
         for w in (self.retire, self.rmdirs, self.cover, self.tidy):
             lay.addWidget(w)
         lay.addWidget(QLabel("Folders to convert into playlists:"))
         self.folders = QListWidget()
         lay.addWidget(self.folders, 1)
-        row = QHBoxLayout()
+        row = FlowLayout()
         self.status = QLabel()
         row.addWidget(self.status, 1)
         b = QPushButton("Preview changes…")
@@ -661,7 +667,7 @@ class PlaylistsTab(QWidget):
 
         right = QVBoxLayout(); right.setSpacing(10)
         head = QHBoxLayout(); head.setSpacing(20)
-        self.cover = QLabel(); self.cover.setFixedSize(176, 176); self.cover.setAlignment(Qt.AlignCenter)
+        self.cover = QLabel(); self.cover.setFixedSize(150, 150); self.cover.setAlignment(Qt.AlignCenter)
         self.cover.setStyleSheet("border:none; border-radius:8px; background:#282828")
         head.addWidget(self.cover)
         cv = QVBoxLayout(); cv.setSpacing(6)
@@ -673,7 +679,7 @@ class PlaylistsTab(QWidget):
         cv.addWidget(self.title)
         self.path = QLabel(); self.path.setWordWrap(True); self.path.setStyleSheet("color:#a7a7a7")
         cv.addWidget(self.path)
-        hb = QHBoxLayout()
+        hb = FlowLayout()
         play = QPushButton("▶  Play"); play.setProperty("primary", True); play.clicked.connect(lambda: self._play_from(0))
         hb.addWidget(play)
         for text, fn, tip in [
@@ -688,7 +694,7 @@ class PlaylistsTab(QWidget):
         head.addLayout(cv, 1)
         right.addLayout(head)
 
-        row = QHBoxLayout()
+        row = FlowLayout()
         yt = QPushButton("↓  Download from YouTube…"); yt.setProperty("primary", True)
         yt.setToolTip("Paste a YouTube / YouTube Music link (a song or a whole playlist): it is downloaded "
                       "into Library\\ and added here (after a preview).")
@@ -713,7 +719,7 @@ class PlaylistsTab(QWidget):
         self.songs.itemDoubleClicked.connect(lambda it: self._play_from(self.songs.row(it)))
         right.addWidget(self.songs, 1)
 
-        row = QHBoxLayout()
+        row = FlowLayout()
         for text, fn, tip in [
                 ("Remove from playlist", self._remove_songs, "Takes the selected songs out of this playlist. "
                                                              "The files stay in your library."),
@@ -804,7 +810,7 @@ class PlaylistsTab(QWidget):
                 it.setForeground(QBrush(QColor("#ff8a80")))
             self.songs.addItem(it)
         from .gui_shell import cover_pixmap, playlist_image
-        self.cover.setPixmap(cover_pixmap(pl.name, 176, playlist_image(pl)))
+        self.cover.setPixmap(cover_pixmap(pl.name, 150, playlist_image(pl)))
 
     def _changed(self):
         self._fill_list(self.list.currentRow())
@@ -1046,7 +1052,7 @@ class QuarantineTab(QWidget):
         self.q = QTableWidget(); setup_table(self.q, ["Batch", "Original location", "Size", "Now at"], 1)
         self.q.setSelectionMode(QAbstractItemView.ExtendedSelection)
         lay.addWidget(self.q, 2)
-        row = QHBoxLayout()
+        row = FlowLayout()
         self.qinfo = QLabel(); row.addWidget(self.qinfo, 1)
         for text, fn in [("Restore selected…", self._restore), ("Send selected to Recycle Bin…", self._recycle),
                          ("Delete selected permanently…", self._delete), ("Open quarantine folder", self._open)]:
@@ -1055,7 +1061,7 @@ class QuarantineTab(QWidget):
         lay.addWidget(QLabel("<b>Undo log</b> — every batch of changes this app applied, newest first."))
         self.h = QTableWidget(); setup_table(self.h, ["Batch", "When", "What", "Changes", "Status"], 2)
         lay.addWidget(self.h, 1)
-        row = QHBoxLayout(); row.addStretch(1)
+        row = FlowLayout(); row.addStretch(1)
         b = QPushButton("Undo selected batch…"); b.clicked.connect(self._undo); row.addWidget(b)
         lay.addLayout(row)
         self.items: list[ops.QuarantineItem] = []
@@ -1146,7 +1152,12 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} {__version__}")
-        self.resize(1300, 820)
+        scr = QApplication.primaryScreen().availableGeometry() if QApplication.primaryScreen() else None
+        self.setMinimumSize(760, 520)
+        if scr is not None:
+            self.resize(min(1300, int(scr.width() * 0.92)), min(840, int(scr.height() * 0.9)))
+        else:
+            self.resize(1300, 820)
         self.settings = QSettings("MusicLibraryTidy", "MusicLibraryTidy")
         self.lib: Library | None = None
         self.groups: list[DupGroup] = []

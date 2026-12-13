@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import botconfig
+from .flowlayout import FlowLayout
 from . import downloader as dl
 from . import toolsetup
 from .ops import _pid_alive
@@ -76,8 +77,9 @@ class PhoneTab(QWidget):
         # 1. tools
         g = QGroupBox("1. Download tools (free, from their official GitHub pages)")
         v = QVBoxLayout(g)
-        self.tools_lbl = QLabel(); self.tools_lbl.setTextFormat(Qt.RichText); v.addWidget(self.tools_lbl)
-        row = QHBoxLayout()
+        self.tools_lbl = QLabel(); self.tools_lbl.setTextFormat(Qt.RichText); self.tools_lbl.setWordWrap(True)
+        v.addWidget(self.tools_lbl)
+        row = FlowLayout()
         self.install_btn = QPushButton("Install missing tools…"); self.install_btn.clicked.connect(self._install)
         row.addWidget(self.install_btn)
         b = QPushButton("Check again"); b.clicked.connect(self.refresh_tools); row.addWidget(b)
@@ -90,7 +92,7 @@ class PhoneTab(QWidget):
         g = QGroupBox("2. Music folder the bot works on")
         v = QVBoxLayout(g)
         self.folder_lbl = QLabel(); self.folder_lbl.setWordWrap(True); v.addWidget(self.folder_lbl)
-        row = QHBoxLayout()
+        row = FlowLayout()
         b = QPushButton("Use the folder that's open in this app"); b.clicked.connect(self._use_folder)
         row.addWidget(b); row.addStretch(1)
         v.addLayout(row)
@@ -109,13 +111,14 @@ class PhoneTab(QWidget):
         v.addWidget(how)
         row = QHBoxLayout()
         self.token_edit = QLineEdit(); self.token_edit.setEchoMode(QLineEdit.Password)
+        self.token_edit.setMinimumWidth(120)
         self.token_edit.setPlaceholderText("Paste the bot token here (stored encrypted on this PC)")
         row.addWidget(self.token_edit, 1)
         b = QPushButton("Save token"); b.clicked.connect(self._save_token); row.addWidget(b)
         b = QPushButton("Forget token"); b.clicked.connect(self._forget_token); row.addWidget(b)
         v.addLayout(row)
         self.token_lbl = QLabel(); self.token_lbl.setWordWrap(True); v.addWidget(self.token_lbl)
-        row = QHBoxLayout()
+        row = FlowLayout()
         self.invite_btn = QPushButton("Invite the bot to your server…"); self.invite_btn.clicked.connect(self._invite)
         row.addWidget(self.invite_btn)
         row.addStretch(1)
@@ -125,7 +128,7 @@ class PhoneTab(QWidget):
         # 4. run
         g = QGroupBox("4. Run the bot")
         v = QVBoxLayout(g)
-        row = QHBoxLayout()
+        row = FlowLayout()
         self.run_lbl = QLabel(); row.addWidget(self.run_lbl, 1)
         self.start_btn = QPushButton("Start"); self.start_btn.clicked.connect(self._start); row.addWidget(self.start_btn)
         self.stop_btn = QPushButton("Stop"); self.stop_btn.clicked.connect(self._stop); row.addWidget(self.stop_btn)
@@ -165,7 +168,8 @@ class PhoneTab(QWidget):
         t = dl.find_tools(botconfig.load().get("ytdlp_path") or None)
         rows = []
         for name, path in (("yt-dlp", t.ytdlp), ("ffmpeg", t.ffmpeg), ("Deno / Node.js", t.js_path)):
-            rows.append(f"{'✔' if path else '✖'} <b>{name}</b>: {path or 'not found'}")
+            short = ("…\\" + "\\".join(path.replace("/", "\\").split("\\")[-2:])) if path else "not found"
+            rows.append(f"{'✔' if path else '✖'} <b>{name}</b>: {short}")
         self.tools_lbl.setText("<br>".join(rows))
         self.install_btn.setEnabled(not t.ok)
         self._tools = t

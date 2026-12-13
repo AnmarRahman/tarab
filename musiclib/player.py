@@ -99,11 +99,11 @@ class NowPlayingBar(QWidget):
         self.artist = QLabel(""); self.artist.setStyleSheet("color:#a7a7a7; font-size:9pt")
         self.where = QLabel(""); self.where.setStyleSheet("color:#7a7a7a; font-size:8pt")
         for w in (self.title, self.artist, self.where):
-            w.setMaximumWidth(300)
+            w.setMaximumWidth(290); w.setMinimumWidth(10)
             tv.addWidget(w)
         tv.addStretch(1)
         left.addLayout(tv)
-        lw = QWidget(); lw.setLayout(left); lw.setFixedWidth(380)
+        lw = QWidget(); lw.setLayout(left); lw.setMinimumWidth(150); lw.setMaximumWidth(360)
         lay.addWidget(lw)
         # centre: controls and position
         mid = QVBoxLayout(); mid.setSpacing(4)
@@ -130,9 +130,9 @@ class NowPlayingBar(QWidget):
         # right: volume
         right = QHBoxLayout()
         right.addWidget(QLabel("🔈"))
-        self.vol = QSlider(Qt.Horizontal); self.vol.setRange(0, 100); self.vol.setFixedWidth(110)
+        self.vol = QSlider(Qt.Horizontal); self.vol.setRange(0, 100); self.vol.setFixedWidth(80)
         right.addWidget(self.vol)
-        rw = QWidget(); rw.setLayout(right); rw.setFixedWidth(160)
+        rw = QWidget(); rw.setLayout(right); rw.setFixedWidth(120)
         lay.addWidget(rw)
 
         self.player = None

@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from .flowlayout import FlowLayout
 from .util import fmt_duration, human_size, long_path, norm_path
 
 ACCENT = "#1DB954"
@@ -248,6 +249,7 @@ def styled_page(w: QWidget) -> QWidget:
 def page_scroll(inner: QWidget) -> QScrollArea:
     styled_page(inner)
     sa = QScrollArea(); sa.setWidgetResizable(True); sa.setFrameShape(QFrame.NoFrame)
+    sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
     sa.setWidget(inner)
     return sa
 
@@ -273,7 +275,7 @@ class Sidebar(QWidget):
         self.main = main
         self.setObjectName("sidebar")
         self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setFixedWidth(232)
+        self.setFixedWidth(204)
         v = QVBoxLayout(self); v.setContentsMargins(14, 18, 14, 14); v.setSpacing(6)
         head = QHBoxLayout()
         from .gui import ICON_PATH
@@ -296,7 +298,8 @@ class Sidebar(QWidget):
         v.addSpacing(6)
         b = QPushButton("＋   Create playlist"); b.setObjectName("side"); b.clicked.connect(main.new_playlist)
         v.addWidget(b)
-        b = QPushButton("↓   Download from YouTube"); b.setObjectName("side"); b.clicked.connect(main.download)
+        b = QPushButton("↓   YouTube download"); b.setObjectName("side")
+        b.setToolTip("Download a song, album or playlist from YouTube / YouTube Music"); b.clicked.connect(main.download)
         v.addWidget(b)
         v.addStretch(1)
         self.folder = label("No music folder yet", "subtle", wrap=True)
@@ -345,7 +348,7 @@ class HomePage(QWidget):
         v = QVBoxLayout(inner); v.setContentsMargins(32, 28, 32, 28); v.setSpacing(16)
         self.hello = label("", "h1"); v.addWidget(self.hello)
         self.sub = label("", "subtle"); v.addWidget(self.sub)
-        actions = QHBoxLayout()
+        actions = FlowLayout()
         b = primary(QPushButton("↓  Download from YouTube")); b.clicked.connect(main.download); actions.addWidget(b)
         b = QPushButton("＋  New playlist"); b.clicked.connect(main.new_playlist); actions.addWidget(b)
         b = QPushButton("📂  Add songs from your PC"); b.clicked.connect(main.import_songs); actions.addWidget(b)
@@ -479,7 +482,7 @@ class SongsPage(QWidget):
         head.addStretch(1)
         self.search = QLineEdit(); self.search.setObjectName("search")
         self.search.setPlaceholderText("🔍  Search title, artist or album")
-        self.search.setFixedWidth(340)
+        self.search.setMinimumWidth(160); self.search.setMaximumWidth(340)
         self.search.textChanged.connect(self._filter)
         head.addWidget(self.search)
         v.addLayout(head)
@@ -487,7 +490,7 @@ class SongsPage(QWidget):
         self.table.setSortingEnabled(True)
         self.table.itemDoubleClicked.connect(lambda it: self._play_row(it.row()))
         v.addWidget(self.table, 1)
-        row = QHBoxLayout()
+        row = FlowLayout()
         for text, fn in (("▶  Play", self._play), ("Show in folder", self._reveal),
                          ("＋  Add to playlist…", self._add_to_playlist)):
             b = QPushButton(text); b.clicked.connect(fn); row.addWidget(b)
@@ -584,12 +587,13 @@ class PlaylistsPage(QWidget):
         # grid
         g = styled_page(QWidget())
         gv = QVBoxLayout(g); gv.setContentsMargins(32, 28, 32, 20); gv.setSpacing(12)
-        head = QHBoxLayout()
+        head = FlowLayout()
         head.addWidget(label("Your playlists", "h1"))
         self.count = label("", "subtle"); head.addWidget(self.count, 0, Qt.AlignBottom)
         head.addStretch(1)
         self.search = QLineEdit(); self.search.setObjectName("search")
-        self.search.setPlaceholderText("🔍  Find a playlist"); self.search.setFixedWidth(260)
+        self.search.setPlaceholderText("🔍  Find a playlist")
+        self.search.setMinimumWidth(140); self.search.setMaximumWidth(260)
         self.search.textChanged.connect(lambda _: self.refresh())
         head.addWidget(self.search)
         b = primary(QPushButton("＋  New playlist")); b.clicked.connect(main.new_playlist); head.addWidget(b)
@@ -644,7 +648,8 @@ class CleanUpPage(QWidget):
         self.tabs = QTabWidget()
         self.tabs.addTab(main.overview, "Overview")
         self.tabs.addTab(main.dups, "Duplicates")
-        self.tabs.addTab(main.consolidate, "Organise folders")
+        main.consolidate.folders.setMinimumHeight(150)
+        self.tabs.addTab(page_scroll(main.consolidate), "Organise folders")
         self.tabs.addTab(main.quarantine, "Quarantine && Undo")
         v.addWidget(self.tabs, 1)
 
@@ -663,7 +668,7 @@ class SettingsPage(QWidget):
                           "Playlists\\ inside it.", "subtle", wrap=True))
         self.root = label("No folder chosen yet", wrap=True); self.root.setStyleSheet("font-weight:600")
         c.addWidget(self.root)
-        row = QHBoxLayout()
+        row = FlowLayout()
         b = primary(QPushButton("Choose music folder…")); b.clicked.connect(main.choose_folder); row.addWidget(b)
         b = QPushButton("Rescan"); b.clicked.connect(main.rescan); row.addWidget(b)
         b = QPushButton("Open in Explorer")
@@ -681,7 +686,7 @@ class SettingsPage(QWidget):
                   "aren't stored twice."),
                  ("＋  Create playlist…", main.new_playlist, "An empty playlist you can fill later.")]
         for r, (text, fn, tip) in enumerate(items):
-            b = QPushButton(text); b.clicked.connect(fn); b.setMinimumWidth(230)
+            b = QPushButton(text); b.clicked.connect(fn); b.setMinimumWidth(200)
             grid.addWidget(b, r, 0)
             grid.addWidget(label(tip, "subtle", wrap=True), r, 1)
         grid.setColumnStretch(1, 1)
@@ -693,7 +698,7 @@ class SettingsPage(QWidget):
         self.version = label(f"Tarab {__version__}", wrap=True); c.addWidget(self.version)
         c.addWidget(label("Tarab checks for a new version when it starts. You can also update from Discord "
                           "with /update.", "subtle", wrap=True))
-        row = QHBoxLayout()
+        row = FlowLayout()
         b = QPushButton("Check for updates…"); b.clicked.connect(lambda: main.check_updates(quiet=False))
         row.addWidget(b)
         b = QPushButton("What's new (GitHub)")
