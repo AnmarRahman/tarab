@@ -380,6 +380,8 @@ class MusicBot(discord.Client):
         register_commands(self)
 
     async def setup_hook(self):
+        self._scan_loop = asyncio.get_running_loop()
+        jellyfin.SCHEDULER.on_started = self._auto_scan_started
         await asyncio.to_thread(self.service.rescan)
         n = await asyncio.to_thread(self.service.clean_old_staging)
         if n:
@@ -397,10 +399,52 @@ class MusicBot(discord.Client):
         await self.tree.sync(guild=guild)
 
     # -------------------------------------------------------------- jellyfin
+    async def follow_scan(self, jf, status, what):
+        """Edit the status message with the scan's progress until Jellyfin is done (max 1 hour)."""
+        seen_running, last = False, ""
+        await asyncio.sleep(3)
+        for i in range(720):
+            try:
+                st = await asyncio.to_thread(jf.state)
+            except jellyfin.JellyfinError as e:
+                await status.edit(content=f"⚠️ Lost contact with Jellyfin while scanning {what}: {e}")
+                return
+            if st.running:
+                seen_running = True
+                text = f"🔄 Jellyfin is scanning {what}… " + (f"{st.percent:.0f}%" if st.percent is not None else "")
+                if text != last:
+                    last = text
+                    try:
+                        await status.edit(content=text)
+                    except discord.HTTPException:
+                        pass
+            elif seen_running or i > 2:
+                await status.edit(content=f"✅ Jellyfin finished scanning {what}. New and changed songs are in "
+                                          "Finamp now (pull down to refresh).")
+                return
+            await asyncio.sleep(5)
+        await status.edit(content=f"🔄 Jellyfin is still scanning {what}; check its dashboard for progress.")
+
+    def _auto_scan_started(self, jf, name: str):
+        """Called from the scheduler's thread when the automatic music scan starts: tell the channel."""
+        async def post():
+            ch = self.get_channel(self.cfg.get("channel_id") or 0)
+            if ch is None:
+                return
+            status = await ch.send(f"🔄 Jellyfin started scanning **{name}** for your new music…")
+            await self.follow_scan(jf, status, f"**{name}**")
+        try:
+            asyncio.run_coroutine_threadsafe(post(), self._scan_loop)
+        except (RuntimeError, AttributeError):
+            pass
+
     async def jellyfin_after_change(self) -> str:
         """Ask Jellyfin to scan the music library after a change (if set up); returns a note."""
         note = await asyncio.to_thread(jellyfin.autoscan_music, self.service.root)
-        return f"\n🔄 {note}" if note else "\nJellyfin shows it after its next library scan (or use `/scan`)."
+        if note:
+            return "\n🔄 Jellyfin will scan your music about a minute after your last change; I'll post here when " \
+                   "it starts and when it's done."
+        return "\nJellyfin shows it after its next library scan (or use `/scan`)."
 
     # -------------------------------------------------------------- checks
     def allowed(self, user_id: int, channel_id: int) -> str | None:
@@ -573,6 +617,7 @@ def register_commands(bot: MusicBot):
         if await deny(interaction):
             return
         await interaction.response.defer()
+        jellyfin.SCHEDULER.cancel()   # a waiting automatic scan: this one replaces it
         try:
             jf = jellyfin.Jellyfin()
             st = await asyncio.to_thread(jf.state)
@@ -581,7 +626,7 @@ def register_commands(bot: MusicBot):
                 status = await interaction.channel.send(f"🔄 Jellyfin is already scanning{pct}; following that one.")
                 await interaction.followup.send("A scan is already running, so I didn't start another.",
                                                 ephemeral=True)
-                bot.loop.create_task(_follow_scan(jf, status, "your libraries"))
+                bot.loop.create_task(bot.follow_scan(jf, status, "your libraries"))
                 return
             if library and library != "__all__":
                 lib = await asyncio.to_thread(jf.find_library, library)
@@ -596,33 +641,7 @@ def register_commands(bot: MusicBot):
             return await interaction.followup.send(f"⚠️ {e}")
         status = await interaction.channel.send(f"🔄 Jellyfin is scanning {what}…")
         await interaction.followup.send(f"Started a scan of {what}.", ephemeral=True)
-        bot.loop.create_task(_follow_scan(jf, status, what))
-
-    async def _follow_scan(jf, status, what):
-        """Edit the status message with the scan's progress until Jellyfin is done (max 1 hour)."""
-        seen_running, last = False, ""
-        await asyncio.sleep(3)
-        for _ in range(720):
-            try:
-                st = await asyncio.to_thread(jf.state)
-            except jellyfin.JellyfinError as e:
-                await status.edit(content=f"⚠️ Lost contact with Jellyfin while scanning {what}: {e}")
-                return
-            if st.running:
-                seen_running = True
-                text = f"🔄 Jellyfin is scanning {what}… " + (f"{st.percent:.0f}%" if st.percent is not None else "")
-                if text != last:
-                    last = text
-                    try:
-                        await status.edit(content=text)
-                    except discord.HTTPException:
-                        pass
-            elif seen_running or _ > 2:
-                await status.edit(content=f"✅ Jellyfin finished scanning {what}. New and changed files show up "
-                                          "in Finamp now (pull down to refresh).")
-                return
-            await asyncio.sleep(5)
-        await status.edit(content=f"🔄 Jellyfin is still scanning {what}; check its dashboard for progress.")
+        bot.loop.create_task(bot.follow_scan(jf, status, what))
 
     @tree.command(name="search", description="Search YouTube Music / YouTube by song name, then pick one to download")
     @app_commands.describe(query="Song name (add the artist for a better match)",

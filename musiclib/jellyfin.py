@@ -155,6 +155,7 @@ class _MusicScanScheduler:
         self._root: str | None = None
         self._thread: threading.Thread | None = None
         self.last_note = ""
+        self.on_started = None      # callable(jf, library_name) run (in the scan thread) when a scan starts
 
     @property
     def pending(self) -> bool:
@@ -169,6 +170,13 @@ class _MusicScanScheduler:
                 return
             self._thread = threading.Thread(target=self._run, name="jellyfin-music-scan", daemon=True)
             self._thread.start()
+
+    def cancel(self) -> bool:
+        """Drop a scan that is still waiting (e.g. the user started one by hand). True if one was waiting."""
+        with self._lock:
+            had = self._due is not None
+            self._due = None
+            return had
 
     def flush(self) -> None:
         """Ask now (e.g. the app is closing) if a scan is still waiting for its quiet moment."""
@@ -205,6 +213,12 @@ class _MusicScanScheduler:
                     jf.scan_all()
                     self.last_note = "asked Jellyfin to scan all libraries (no music library found)"
                 log.info(self.last_note)
+                cb = self.on_started
+                if cb:
+                    try:
+                        cb(jf, lib.name if lib else "all libraries")
+                    except Exception:
+                        log.exception("scan-started callback failed")
             except JellyfinError as e:
                 log.warning("couldn't ask Jellyfin to scan: %s", e)
                 with self._lock:

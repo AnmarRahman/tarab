@@ -590,6 +590,50 @@ class ScanSchedulerTests(unittest.TestCase):
             self.assertEqual(calls, ["m1", "m1"])     # asked once it finished
             sched.request("root"); sched.flush()      # closing the app: ask now
             self.assertEqual(calls, ["m1", "m1", "m1"])
+            started = []
+            sched.on_started = lambda jf, name: started.append(name)
+            sched.request("root"); self.assertTrue(sched.cancel())   # /scan replaces a waiting scan
+            _t.sleep(0.6)
+            self.assertEqual(len(calls), 3)
+            sched.request("root"); _t.sleep(0.8)
+            self.assertEqual(started, ["Music"])      # the bot is told when it starts
+
+    def test_bot_posts_when_automatic_scan_starts_and_ends(self):
+        import threading as _th
+        from musiclib import jellyfin
+        from musiclib.bot import MusicBot
+        sent = []
+
+        class Msg:
+            def __init__(self, text):
+                self.text = [text]
+
+            async def edit(self, content=None, **k):
+                self.text.append(content)
+
+        class Chan:
+            async def send(self, text, **k):
+                m = Msg(text); sent.append(m); return m
+
+        class JF:
+            def state(self):
+                return jellyfin.ScanState(False, None, [])
+
+        async def go():
+            b = MusicBot({"library_root": tempfile.gettempdir(), "owner_id": 1, "channel_id": 2}, True)
+            b.get_channel = lambda cid: Chan() if cid == 2 else None
+            b._scan_loop = asyncio.get_running_loop()
+            real_sleep = asyncio.sleep
+            with mock.patch("musiclib.bot.asyncio.sleep", lambda s: real_sleep(0)):
+                t = _th.Thread(target=b._auto_scan_started, args=(JF(), "Music")); t.start(); t.join()
+                for _ in range(50):
+                    await real_sleep(0.02)
+                    if sent and sent[0].text[-1].startswith("✅"):
+                        break
+            await b.close()
+        asyncio.run(go())
+        self.assertTrue(sent[0].text[0].startswith("🔄 Jellyfin started scanning **Music**"))
+        self.assertTrue(sent[0].text[-1].startswith("✅ Jellyfin finished scanning **Music**"))
 
 
 class BotWiringTests(unittest.TestCase):
