@@ -152,7 +152,7 @@ class PhoneTab(QWidget):
         self.refresh_tools()
         cfg = botconfig.load()
         root = cfg.get("library_root") or ""
-        self.folder_lbl.setText(root if root else "Not set yet: open your music folder (toolbar), then press the button.")
+        self.folder_lbl.setText(root if root else "Not set yet: choose your music folder above, then press the button.")
         tok = botconfig.has_token()
         self.token_lbl.setText("✔ A token is saved (encrypted for this Windows user)." if tok else "No token saved yet.")
         self.invite_btn.setEnabled(tok)
@@ -214,7 +214,7 @@ class PhoneTab(QWidget):
 
     def _use_folder(self):
         if not self.main.lib:
-            QMessageBox.information(self, "No folder", "Open your music folder first (toolbar: Open library folder…).")
+            QMessageBox.information(self, "No folder", "Choose your music folder first (Settings → Choose music folder…).")
             return
         botconfig.update(library_root=self.main.lib.root)
         self.refresh_all()
@@ -397,7 +397,7 @@ def download_from_youtube(main, current_playlist: str | None, has_unsaved: bool)
     svc = MusicService(main.lib.root, botconfig.load().get("ytdlp_path") or None, who="app")
     tools = svc.tools()
     if not tools.ok:
-        QMessageBox.information(main, "Tools missing", "Install the download tools first (tab Phone (Discord), "
+        QMessageBox.information(main, "Tools missing", "Install the download tools first (Settings → Discord bot, "
                                                         "step 1):\n\n" + "\n".join(tools.missing()))
         return
     d = YouTubeDialog(main)

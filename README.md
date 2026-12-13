@@ -59,7 +59,13 @@ and PyInstaller for building. Nothing is sent over the network, and no account i
 
 ## How to use it
 
-1. **Open library folder…** and choose your music root, for example `C:\Users\<you>\Desktop\MUSIC`.
+The window has a sidebar: **Home** (your stats, playlists and recently added songs), **Songs** (every song,
+with search; play, add to a playlist, remove), **Playlists** (your playlists as cards; click one to edit it),
+**Clean up** (Overview, Duplicates, Organise folders, Quarantine & Undo) and **Settings** (music folder, adding
+music, updates, Discord bot). Tarab reopens your music folder by itself the next time it starts.
+
+
+1. **Settings → Choose music folder…** and choose your music root, for example `C:\Users\<you>\Desktop\MUSIC`.
    The app scans every subfolder. Each folder that contains audio files counts as a playlist, and
    existing `.m3u`/`.m3u8` files are read too. The **Overview** tab shows what was found.
    The first scan creates the hidden `.musiclib` folder in the music root, which holds the tag cache
@@ -194,7 +200,7 @@ This is recommended because the files can still be recovered from the Recycle Bi
 
 ## Downloading from YouTube, and the Discord bot (phone control)
 
-- **On the PC:** in the Playlists tab, click **Download from YouTube…** and paste a YouTube or YouTube
+- **On the PC:** in the sidebar (or on a playlist's page), click **Download from YouTube…** and paste a YouTube or YouTube
   Music link (a song, an album or a whole playlist). After the download, choose where the songs go:
   a new playlist (named after the YouTube playlist by default), an existing one, or just the library.
   **New playlist…** in the same tab makes an empty playlist.
@@ -216,7 +222,7 @@ It needs three free tools, which the app downloads itself from their official Gi
 
 ## Removing songs
 
-- **In the app (Playlists tab):** select songs and click **Remove from playlist** (the files stay in
+- **In the app (a playlist's page, or Songs):** select songs and click **Remove from playlist** (the files stay in
   your library), or **Remove from library…**, which takes them out of *every* playlist and moves the
   files to the quarantine folder. Then **Preview & save**.
 - **From Discord:** `/remove`, see [SETUP-SERVER.md](SETUP-SERVER.md).
@@ -255,7 +261,7 @@ To publish a new version: raise `__version__` in `musiclib/__init__.py`, commit,
 - `musiclib\updater.py` checks GitHub for a newer release and swaps in the new exe.
 - `musiclib\bot.py` is the Discord bot (discord.py, slash commands plus pasted links, buttons and menus).
 - `musiclib\botconfig.py` holds the bot settings in `%APPDATA%\MusicLibraryTidy\`, with the token encrypted by Windows DPAPI.
-- `musiclib\gui.py` is the PySide6 user interface, and `musiclib\gui_phone.py` is its Phone (Discord) tab and the YouTube dialog.
+- `musiclib\gui.py` is the PySide6 user interface, and `musiclib\gui_shell.py` is the dark theme, sidebar and pages, and `musiclib\gui_phone.py` is the Discord bot section and the YouTube dialogs.
 - The desktop app and the bot never change the library at the same time (`ops.library_lock`). A playlist that was changed on disk after the app opened it can't be saved over.
 
 Tests use a generated sample library. It has overlapping playlists, mixed `.m4a`/`.mp3`, Arabic folder,

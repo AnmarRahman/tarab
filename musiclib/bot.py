@@ -634,10 +634,10 @@ def run_bot() -> int:
     cfg = botconfig.load()
     token = botconfig.load_token()
     if not token:
-        log.error("no Discord bot token saved: open the app, tab 'Phone (Discord)'")
+        log.error("no Discord bot token saved: open the app, Settings → Discord bot")
         return 2
     if not cfg.get("library_root") or not os.path.isdir(cfg["library_root"]):
-        log.error("no music folder set (or it doesn't exist): open the app, tab 'Phone (Discord)'")
+        log.error("no music folder set (or it doesn't exist): open the app, Settings → Discord bot")
         return 2
     with open(os.path.join(botconfig.config_dir(), "bot.pid"), "w") as f:
         f.write(str(os.getpid()))

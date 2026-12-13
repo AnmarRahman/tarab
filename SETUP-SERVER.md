@@ -14,7 +14,7 @@ user. It takes about 15 minutes. Nothing here changes Jellyfin's own settings.
 
 ## 2. Open your music folder
 
-1. Click **Open library folder…** in the toolbar.
+1. Open **Settings** (left sidebar) and click **Choose music folder…**.
 2. Choose the folder your Jellyfin music library points at. For example, that might be
    `C:\Users\<you>\Desktop\MUSIC\MUSIC PLAYLISTS FULL` or its parent `MUSIC` folder: use
    whichever one Jellyfin uses.
@@ -25,7 +25,7 @@ Every step shows a preview before anything moves. The bot also works on your cur
 
 ## 3. Install the download tools
 
-1. Open the **Phone (Discord)** tab.
+1. Open **Settings** and scroll down to **Discord bot**.
 2. Under step 1, click **Install missing tools…** and answer Yes. Tarab downloads three free
    programs from their official GitHub pages (about 250 MB in all), checks each against its
    published checksum, and keeps them in `%LOCALAPPDATA%\Tarab\tools\`. No admin rights needed.
@@ -45,7 +45,7 @@ share one bot login: each one's slash commands would erase the other's.
 3. On the same Bot page, scroll to **Privileged Gateway Intents** and turn on
    **Message Content Intent**. Click **Save Changes**. This lets you paste links without typing a
    command.
-4. Back in the app (step 3 of the tab), paste the token into the box and click **Save token**.
+4. Back in the app (step 3 of the Discord bot section in Settings), paste the token into the box and click **Save token**.
    It's stored encrypted for your Windows user, and nowhere else.
 5. Click **Invite the bot to your server…**. Your browser opens Discord's invite page. Choose the
    server you want to use, and click **Authorise**.
@@ -53,7 +53,7 @@ share one bot login: each one's slash commands would erase the other's.
 
 ## 5. Point the bot at your music and start it
 
-1. Under step 2 of the tab, click **Use the folder that's open in this app**.
+1. Under step 2 of the Discord bot section, click **Use the folder that's open in this app**.
 2. Under step 4, click **Start**. The status changes to "● Running", and the log shows
    `online as Music#1234`.
 3. Tick **Start the bot when Windows starts**. The bot then runs in the background whenever you're
@@ -103,14 +103,14 @@ monitoring on, that happens within a minute or so. Otherwise, run *Scan Media Li
 
 ## Good to know
 
-- **Undo:** every change is also listed in the app's **Quarantine & Undo** tab, where you can undo it
+- **Undo:** every change is also listed in the app's **Clean up → Quarantine & Undo**, where you can undo it
   too. If you press Cancel in Discord, the download is thrown away and nothing changes.
 - **The VM must be on and you must be signed in** for the bot to answer. It starts at sign-in, not at
   boot.
 - **The desktop app and the bot can both be open.** They take turns changing files. If you were
   editing a playlist in the app while the bot changed it, the app asks you to rescan instead of
   overwriting the bot's change.
-- **The bot log** is shown in the Phone (Discord) tab. The file is
+- **The bot log** is shown in Settings, under Discord bot. The file is
   `%APPDATA%\MusicLibraryTidy\bot.log`.
 - **Error "YouTube asked for a sign-in check":** YouTube's bot protection. Wait a while and try
   again.

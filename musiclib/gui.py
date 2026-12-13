@@ -11,7 +11,8 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QRadioButton, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QToolBar, QVBoxLayout, QWidget,
+    QRadioButton, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget, QToolBar,
+    QVBoxLayout, QWidget,
 )
 
 from . import __version__, ops
@@ -109,16 +110,16 @@ class PlanDialog(QDialog):
         head = QLabel(f"<b>{plan.title}</b> — {len(plan.ops)} operation(s) ({counts}).<br>"
                       "This is a dry run: nothing has been changed yet. Files marked <i>quarantine</i> are "
                       "moved to the quarantine folder, not deleted. Every applied change can be undone from "
-                      "the <i>Quarantine &amp; Undo</i> tab.")
+                      "<i>Clean up → Quarantine &amp; Undo</i>.")
         head.setWordWrap(True)
         lay.addWidget(head)
         self.problems = plan.validate()
         for w in plan.warnings:
-            lab = QLabel("⚠ " + w); lab.setWordWrap(True); lab.setStyleSheet("color:#a15c00")
+            lab = QLabel("⚠ " + w); lab.setWordWrap(True); lab.setStyleSheet("color:#f0a64a")
             lay.addWidget(lab)
         if self.problems:
             lab = QLabel("✖ This plan cannot be applied:\n" + "\n".join(self.problems[:10]))
-            lab.setStyleSheet("color:#b00020"); lab.setWordWrap(True)
+            lab.setStyleSheet("color:#ff8a80"); lab.setWordWrap(True)
             lay.addWidget(lab)
         row = QHBoxLayout()
         row.addWidget(QLabel("Show:"))
@@ -177,7 +178,7 @@ class PlanDialog(QDialog):
         msg = f"Apply {len(self.plan.ops)} change(s) to\n{self.plan.root}?"
         if n_q:
             msg += f"\n\n{n_q} file(s) will be moved to the quarantine folder (not deleted)."
-        msg += "\n\nYou can undo this batch later from the Quarantine & Undo tab."
+        msg += "\n\nYou can undo this batch later in Clean up → Quarantine & Undo."
         if QMessageBox.question(self, "Apply changes?", msg) == QMessageBox.Yes:
             self.accept()
 
@@ -260,7 +261,7 @@ class DuplicatesTab(QWidget):
         rl.addWidget(self.table, 1)
         bottom = QHBoxLayout()
         self.cover = QLabel(); self.cover.setFixedSize(160, 160); self.cover.setAlignment(Qt.AlignCenter)
-        self.cover.setStyleSheet("border:1px solid #bbb; background:#f4f4f4")
+        self.cover.setStyleSheet("border:none; border-radius:8px; background:#282828")
         bottom.addWidget(self.cover)
         btns = QVBoxLayout()
         for text, fn, tip in [
@@ -308,7 +309,7 @@ class DuplicatesTab(QWidget):
             it.setData(Qt.UserRole, i)
             it.setToolTip(LABEL.get(g.reason, g.reason))
             if g.reason == "filename":
-                it.setForeground(QBrush(QColor("#a15c00")))
+                it.setForeground(QBrush(QColor("#f0a64a")))
             self.list.addItem(it)
             shown += 1
         self.list.blockSignals(False)
@@ -493,7 +494,7 @@ class ConsolidateTab(QWidget):
         und = sum(not g.decided for g in groups)
         rem = sum(len(g.removed()) for g in groups)
         self.status.setText(f"{rem} duplicate file(s) marked for quarantine. "
-                            + (f"<span style='color:#a15c00'>{und} group(s) undecided: all their copies will be kept.</span>" if und else ""))
+                            + (f"<span style='color:#f0a64a'>{und} group(s) undecided: all their copies will be kept.</span>" if und else ""))
 
     def preview(self):
         lib = self.main.lib
@@ -637,68 +638,83 @@ class PlaylistsTab(QWidget):
         self.main = main
         self.playlists: list[EditablePlaylist] = []
         self.cur: EditablePlaylist | None = None
-        lay = QHBoxLayout(self)
+        lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0)
         left = QVBoxLayout()
         self.list = QListWidget()
         self.list.currentRowChanged.connect(self._select)
         left.addWidget(self.list, 1)
         for text, fn in [("New playlist…", self._new), ("Rename…", self._rename), ("Delete", self._delete)]:
             b = QPushButton(text); b.clicked.connect(fn); left.addWidget(b)
-        lw = QWidget(); lw.setLayout(left); lw.setMaximumWidth(320)
-        lay.addWidget(lw)
+        self.left_panel = QWidget(); self.left_panel.setLayout(left); self.left_panel.setMaximumWidth(280)
+        lay.addWidget(self.left_panel)
 
-        right = QVBoxLayout()
-        head = QHBoxLayout()
-        self.cover = QLabel(); self.cover.setFixedSize(180, 180); self.cover.setAlignment(Qt.AlignCenter)
-        self.cover.setStyleSheet("border:1px solid #bbb; background:#f4f4f4")
+        right = QVBoxLayout(); right.setSpacing(10)
+        head = QHBoxLayout(); head.setSpacing(20)
+        self.cover = QLabel(); self.cover.setFixedSize(176, 176); self.cover.setAlignment(Qt.AlignCenter)
+        self.cover.setStyleSheet("border:none; border-radius:8px; background:#282828")
         head.addWidget(self.cover)
-        cv = QVBoxLayout()
-        self.title = QLabel(); self.title.setStyleSheet("font-size:16px; font-weight:600")
-        cv.addWidget(self.title)
-        self.path = QLabel(); self.path.setWordWrap(True); self.path.setStyleSheet("color:#666")
-        cv.addWidget(self.path)
-        b = QPushButton("Set cover image…"); b.clicked.connect(self._set_cover); cv.addWidget(b)
-        b = QPushButton("Remove cover image"); b.clicked.connect(self._remove_cover); cv.addWidget(b)
-        note = QLabel("Saved as “&lt;playlist name&gt;-poster.jpg” next to the playlist file, which Jellyfin "
-                      "shows as the playlist's picture after its next library scan.")
-        note.setWordWrap(True); note.setStyleSheet("color:#666")
-        cv.addWidget(note)
+        cv = QVBoxLayout(); cv.setSpacing(6)
         cv.addStretch(1)
+        kind = QLabel("PLAYLIST"); kind.setStyleSheet("color:#a7a7a7; font-weight:600; font-size:9pt")
+        cv.addWidget(kind)
+        self.title = QLabel(); self.title.setStyleSheet("font-size:26pt; font-weight:800")
+        self.title.setWordWrap(True)
+        cv.addWidget(self.title)
+        self.path = QLabel(); self.path.setWordWrap(True); self.path.setStyleSheet("color:#a7a7a7")
+        cv.addWidget(self.path)
+        hb = QHBoxLayout()
+        for text, fn, tip in [
+                ("Rename…", self._rename, ""), ("Delete playlist", self._delete, "Moves the playlist file to "
+                                                                                  "quarantine when you save."),
+                ("Set cover…", self._set_cover, "Saved as “<playlist name>-poster.jpg” next to the playlist; "
+                                                "Jellyfin shows it after its next library scan."),
+                ("Remove cover", self._remove_cover, "")]:
+            b = QPushButton(text); b.clicked.connect(fn); b.setToolTip(tip); hb.addWidget(b)
+        hb.addStretch(1)
+        cv.addLayout(hb)
         head.addLayout(cv, 1)
         right.addLayout(head)
-        self.songs = QListWidget()
-        self.songs.setDragDropMode(QAbstractItemView.InternalMove)
-        self.songs.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self.songs.model().rowsMoved.connect(self._sync_order)
-        right.addWidget(self.songs, 1)
+
         row = QHBoxLayout()
-        new_btn = QPushButton("Add new downloaded songs…")
-        new_btn.setToolTip("Pick newly downloaded files (or a folder). New songs go into Library\\, "
-                           "songs you already have are matched to your existing copy.")
+        yt = QPushButton("↓  Download from YouTube…"); yt.setProperty("primary", True)
+        yt.setToolTip("Paste a YouTube / YouTube Music link (a song or a whole playlist): it is downloaded "
+                      "into Library\\ and added here (after a preview).")
+        yt.clicked.connect(self._youtube)
+        row.addWidget(yt)
+        new_btn = QPushButton("📂  Add songs from your PC")
+        new_btn.setToolTip("Pick song files (or a folder). New songs go into Library\\; songs you already have "
+                           "are matched to your existing copy.")
         menu = QMenu(new_btn)
         menu.addAction("Choose files…", self._import_files)
         menu.addAction("Choose a folder…", self._import_folder)
         new_btn.setMenu(menu)
         row.addWidget(new_btn)
-        yt = QPushButton("Download from YouTube…")
-        yt.setToolTip("Paste a YouTube / YouTube Music link: the song is downloaded into Library\\ and added "
-                      "to this playlist (after a preview).")
-        yt.clicked.connect(self._youtube)
-        row.addWidget(yt)
+        b = QPushButton("＋  Add from your library…"); b.clicked.connect(self._add); row.addWidget(b)
+        row.addStretch(1)
+        right.addLayout(row)
+
+        self.songs = QListWidget()
+        self.songs.setDragDropMode(QAbstractItemView.InternalMove)
+        self.songs.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.songs.model().rowsMoved.connect(self._sync_order)
+        right.addWidget(self.songs, 1)
+
+        row = QHBoxLayout()
         for text, fn, tip in [
-                ("Add songs from library…", self._add, ""),
                 ("Remove from playlist", self._remove_songs, "Takes the selected songs out of this playlist. "
                                                              "The files stay in your library."),
                 ("Remove from library…", self._remove_from_library,
                  "Takes the selected songs out of the library: out of every playlist, and the files go to the "
                  "quarantine folder (not deleted, undoable)."),
-                ("Move up", lambda: self._move(-1), ""), ("Move down", lambda: self._move(1), "")]:
+                ("▲", lambda: self._move(-1), "Move up (or drag songs)"),
+                ("▼", lambda: self._move(1), "Move down (or drag songs)")]:
             b = QPushButton(text); b.clicked.connect(fn); b.setToolTip(tip); row.addWidget(b)
         row.addStretch(1)
-        self.dirty = QLabel()
+        self.dirty = QLabel(); self.dirty.setStyleSheet("color:#f0a64a")
         row.addWidget(self.dirty)
         b = QPushButton("Discard changes"); b.clicked.connect(self._discard); row.addWidget(b)
-        b = QPushButton("Preview && save…"); b.clicked.connect(self._save); row.addWidget(b)
+        b = QPushButton("Preview && save…"); b.setProperty("primary", True); b.clicked.connect(self._save)
+        row.addWidget(b)
         right.addLayout(row)
         rw = QWidget(); rw.setLayout(right)
         lay.addWidget(rw, 1)
@@ -771,7 +787,7 @@ class PlaylistsTab(QWidget):
             it.setData(Qt.UserRole, p)
             it.setToolTip(dp(os.path.relpath(p, lib.root) if t else p))
             if not t:
-                it.setForeground(QBrush(QColor("#b00020")))
+                it.setForeground(QBrush(QColor("#ff8a80")))
             self.songs.addItem(it)
         img = None
         if pl.new_cover:
@@ -891,19 +907,24 @@ class PlaylistsTab(QWidget):
     def _remove_from_library(self):
         if not self.cur or not self.main.lib:
             return
-        lib = self.main.lib
         rows = sorted({i.row() for i in self.songs.selectedIndexes()})
+        self.remove_from_library([self.songs.item(r).data(Qt.UserRole) for r in rows])
+
+    def remove_from_library(self, candidates: list[str]) -> bool:
+        """Take songs out of every playlist and mark the files for quarantine (applied on save)."""
+        lib = self.main.lib
+        if not lib:
+            return False
         paths, seen = [], set()
-        for r in rows:
-            p = self.songs.item(r).data(Qt.UserRole)
+        for p in candidates:
             if lib.track(p) and norm_path(p) not in seen:
                 seen.add(norm_path(p)); paths.append(p)
         if not paths:
             QMessageBox.information(self, "Remove from library",
                                     "Select one or more songs from your library first. (New songs that aren't "
                                     "saved yet, and missing ones, can only be removed from the playlist.)")
-            return
-        others = sorted({pl.name for pl in self.playlists if pl is not self.cur and not pl.deleted
+            return False
+        others = sorted({pl.name for pl in self.playlists if not pl.deleted
                          and any(norm_path(e) in seen for e in pl.entries)}, key=str.casefold)
         names = []
         for p in paths[:12]:
@@ -911,17 +932,17 @@ class PlaylistsTab(QWidget):
             names.append("• " + iso(f"{t.display_artist} – {t.title}" if t.title else os.path.basename(p)))
         if len(paths) > 12:
             names.append(f"…and {len(paths) - 12} more")
-        msg = (f"Remove {len(paths)} song(s) from your library?\n\n" + "\n".join(names) +
-               f"\n\nThey are taken out of “{self.cur.name}”")
-        msg += (" and also out of: " + ", ".join(others) + ".") if others else "."
+        msg = f"Remove {len(paths)} song(s) from your library?\n\n" + "\n".join(names)
+        msg += ("\n\nThey are also taken out of these playlists: " + ", ".join(others) + ".") if others else ""
         msg += ("\nThe files go to the quarantine folder (not deleted; you can restore them or undo)."
-                "\n\nNothing changes until you press Preview & save.")
+                "\n\nYou'll see a preview before anything changes.")
         if QMessageBox.question(self, "Remove from library", msg) != QMessageBox.Yes:
-            return
+            return False
         for pl in self.playlists:
             pl.entries = [e for e in pl.entries if norm_path(e) not in seen]
         self.removals.extend(paths)
         self._changed()
+        return True
 
     def _move(self, delta):
         if not self.cur:
@@ -1116,15 +1137,7 @@ class MainWindow(QMainWindow):
         self.groups: list[DupGroup] = []
         self._threads = []
 
-        tb = QToolBar(); tb.setMovable(False); self.addToolBar(tb)
-        a = QAction("Open library folder…", self); a.triggered.connect(self.choose_folder); tb.addAction(a)
-        a = QAction("Rescan", self); a.triggered.connect(self.rescan); tb.addAction(a)
-        a = QAction("Check for updates…", self); a.triggered.connect(lambda: self.check_updates(quiet=False))
-        tb.addAction(a)
-        tb.addSeparator()
-        self.root_label = QLabel("  No folder chosen"); tb.addWidget(self.root_label)
-
-        self.tabs = QTabWidget()
+        self.root_label = QLabel()   # kept for older code paths; the folder shows in the sidebar/settings
         self.overview = OverviewTab(self)
         self.dups = DuplicatesTab(self)
         self.consolidate = ConsolidateTab(self)
@@ -1132,17 +1145,23 @@ class MainWindow(QMainWindow):
         self.quarantine = QuarantineTab(self)
         from .gui_phone import PhoneTab
         self.phone = PhoneTab(self)
-        self.tabs.addTab(self.overview, "1. Overview")
-        self.tabs.addTab(self.dups, "2. Duplicates")
-        self.tabs.addTab(self.consolidate, "3. Consolidate")
-        self.tabs.addTab(self.playlists, "Playlists")
-        self.tabs.addTab(self.quarantine, "Quarantine && Undo")
-        self.tabs.addTab(self.phone, "Phone (Discord)")
-        self.setCentralWidget(self.tabs)
+        from . import gui_shell as shell
+        self.sidebar = shell.Sidebar(self)
+        self.pages = {"home": shell.HomePage(self), "songs": shell.SongsPage(self),
+                      "playlists": shell.PlaylistsPage(self), "cleanup": shell.CleanUpPage(self),
+                      "settings": shell.SettingsPage(self)}
+        self.stack = QStackedWidget()
+        for key, _ in shell.Sidebar.PAGES:
+            self.stack.addWidget(self.pages[key])
+        self.sidebar.nav.currentRowChanged.connect(self._nav)
+        body = QWidget(); hl = QHBoxLayout(body); hl.setContentsMargins(0, 0, 0, 0); hl.setSpacing(0)
+        hl.addWidget(self.sidebar); hl.addWidget(self.stack, 1)
+        self.setCentralWidget(body)
+        self.sidebar.nav.setCurrentRow(0)
         self.progress = QProgressBar(); self.progress.setMaximumWidth(300); self.progress.hide()
         self.statusBar().addPermanentWidget(self.progress)
         self.update_btn = QPushButton(); self.update_btn.hide()
-        self.update_btn.setStyleSheet("font-weight:bold")
+        self.update_btn.setProperty("primary", True)
         self.statusBar().addPermanentWidget(self.update_btn)
         self._release = None
         self.update_btn.clicked.connect(lambda: self.install_update(self._release))
@@ -1152,6 +1171,78 @@ class MainWindow(QMainWindow):
         updater.cleanup_old()
         if updater.is_frozen():
             self.check_updates(quiet=True)
+
+    # navigation ---------------------------------------------------------------
+    def _nav(self, row: int):
+        from .gui_shell import Sidebar
+        key = Sidebar.PAGES[row][0]
+        self.stack.setCurrentIndex(row)
+        page = self.pages[key]
+        if key == "playlists":
+            page.show_grid()
+        elif hasattr(page, "refresh"):
+            page.refresh()
+
+    def go(self, key: str):
+        from .gui_shell import Sidebar
+        row = [k for k, _ in Sidebar.PAGES].index(key)
+        if self.sidebar.nav.currentRow() == row:
+            self._nav(row)
+        else:
+            self.sidebar.nav.setCurrentRow(row)
+
+    def open_playlist(self, name: str):
+        self.go("playlists")
+        self.pages["playlists"].open(name)
+
+    def _need_folder(self) -> bool:
+        if self.lib:
+            return True
+        QMessageBox.information(self, APP_NAME, "Choose your music folder first (Settings → Choose music folder).")
+        self.go("settings")
+        return False
+
+    def new_playlist(self):
+        if not self._need_folder():
+            return
+        pt = self.playlists
+        n = len(pt.playlists)
+        pt._new()
+        if len(pt.playlists) > n:
+            self.open_playlist(pt.playlists[-1].name)
+
+    def download(self):
+        if self._need_folder():
+            self.playlists._youtube()
+
+    def import_songs(self):
+        if not self._need_folder():
+            return
+        pt = self.playlists
+        names = [p.name for p in pt.playlists if not p.deleted]
+        new = "＋ New playlist…"
+        name, ok = QInputDialog.getItem(self, "Add songs from your PC", "Add the songs to this playlist:",
+                                        [new] + names, 1 if names else 0, False)
+        if not ok:
+            return
+        if name == new:
+            n = len(pt.playlists)
+            pt._new()
+            if len(pt.playlists) == n:
+                return
+            name = pt.playlists[-1].name
+        self.open_playlist(name)
+        box = QMessageBox(self)
+        box.setWindowTitle("Add songs from your PC")
+        box.setText("Pick song files, or a whole folder of songs?")
+        files = box.addButton("Choose files…", QMessageBox.AcceptRole)
+        folder = box.addButton("Choose a folder…", QMessageBox.AcceptRole)
+        box.addButton(QMessageBox.Cancel)
+        box.exec()
+        if box.clickedButton() is files:
+            pt._import_files()
+        elif box.clickedButton() is folder:
+            pt._import_folder()
 
     # background runner ------------------------------------------------------
     def run_bg(self, fn, *args, on_done=None):
@@ -1282,6 +1373,11 @@ class MainWindow(QMainWindow):
         self.consolidate.refresh(lib, self.groups)
         self.playlists.refresh(lib, self.groups)
         self.quarantine.refresh(lib, self.groups)
+        self.sidebar.folder.setText("📁  " + (os.path.basename(lib.root.rstrip("\\")) or lib.root))
+        self.sidebar.folder.setToolTip(lib.root)
+        page = self.stack.currentWidget()
+        if hasattr(page, "refresh"):
+            page.refresh()   # (the playlists page stays on the playlist you were editing)
         self.statusBar().showMessage(f"Scanned {len(lib.tracks)} files, {len(self.groups)} duplicate groups", 8000)
 
     # plans --------------------------------------------------------------------
@@ -1297,9 +1393,28 @@ class MainWindow(QMainWindow):
         self.rescan()
 
 
+def _dark_palette(app: QApplication):
+    from PySide6.QtGui import QPalette
+    app.setStyle("Fusion")
+    pal = QPalette()
+    for role, col in ((QPalette.Window, "#121212"), (QPalette.WindowText, "#ffffff"), (QPalette.Base, "#181818"),
+                      (QPalette.AlternateBase, "#1c1c1c"), (QPalette.Text, "#ffffff"), (QPalette.Button, "#2a2a2a"),
+                      (QPalette.ButtonText, "#ffffff"), (QPalette.Highlight, "#1DB954"),
+                      (QPalette.HighlightedText, "#000000"), (QPalette.ToolTipBase, "#282828"),
+                      (QPalette.ToolTipText, "#ffffff"), (QPalette.PlaceholderText, "#8a8a8a"),
+                      (QPalette.Link, "#1DB954")):
+        pal.setColor(role, QColor(col))
+    pal.setColor(QPalette.Disabled, QPalette.Text, QColor("#666"))
+    pal.setColor(QPalette.Disabled, QPalette.ButtonText, QColor("#666"))
+    app.setPalette(pal)
+    from .gui_shell import THEME
+    app.setStyleSheet(THEME)
+
+
 def main(argv=None):
     app = QApplication(argv or sys.argv)
     app.setApplicationName(APP_NAME)
+    _dark_palette(app)
     if os.path.isfile(ICON_PATH):
         app.setWindowIcon(QIcon(ICON_PATH))
     w = MainWindow()
@@ -1307,4 +1422,8 @@ def main(argv=None):
     args = (argv or sys.argv)[1:]
     if args and os.path.isdir(args[0]):
         w.open_root(args[0])
+    else:   # reopen the music folder from last time, so the dashboard shows your music at once
+        last = w.settings.value("last_root", "")
+        if last and os.path.isdir(last):
+            w.open_root(last)
     return app.exec()
