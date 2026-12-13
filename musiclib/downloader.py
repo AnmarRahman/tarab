@@ -140,7 +140,8 @@ def find_tools(ytdlp_path: str | None = None) -> Tools:
 
 def _run(args: list[str], timeout: float | None = None, on_line: Callable[[str], None] | None = None
          ) -> tuple[int, str, str]:
-    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("_PYI", "_MEIPASS"))}
+    env.update(PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PYINSTALLER_RESET_ENVIRONMENT="1")
     if on_line is None:
         p = subprocess.run(args, capture_output=True, timeout=timeout, creationflags=_NO_WINDOW, env=env,
                            stdin=subprocess.DEVNULL)

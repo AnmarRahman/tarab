@@ -270,9 +270,10 @@ class PhoneTab(QWidget):
         if why:
             QMessageBox.information(self, "Not ready", why)
             return
+        from .updater import clean_env
         subprocess.Popen(bot_command(), creationflags=0x00000008 | 0x00000200,   # DETACHED, NEW_PROCESS_GROUP
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         close_fds=True)
+                         close_fds=True, env=clean_env())   # the bot must not share the app's temp folder
         QTimer.singleShot(2500, self._tick)
 
     def _stop(self):

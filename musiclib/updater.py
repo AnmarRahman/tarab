@@ -147,9 +147,21 @@ def _rm(p: str):
         pass
 
 
+def clean_env() -> dict:
+    """Environment for starting another copy of Tarab.exe.
+
+    The built exe unpacks itself into a temporary _MEI folder and tells its own child processes where
+    that is. A second Tarab started from this one would otherwise reuse this copy's folder, which
+    Windows deletes when this copy closes, leaving the new one without its files (seen as "No such file
+    or directory: ...\\_MEI...\\base_library.zip"). This makes the new copy unpack its own folder."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("_PYI", "_MEIPASS"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
 def launch(args: list[str]) -> None:
-    """Start the (new) Tarab.exe detached."""
+    """Start the (new) Tarab.exe detached, as an independent copy."""
     exe = os.path.join(os.path.dirname(exe_path()), EXE_NAME)
     flags = 0x00000008 | 0x00000200   # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     subprocess.Popen([exe, *args], creationflags=flags, close_fds=True,
-                     cwd=os.path.dirname(exe))
+                     cwd=os.path.dirname(exe), env=clean_env())

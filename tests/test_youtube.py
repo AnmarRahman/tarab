@@ -508,6 +508,16 @@ class JellyfinTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class CleanEnvTests(unittest.TestCase):
+    def test_new_copies_get_their_own_temp_folder(self):
+        from musiclib import updater
+        with mock.patch.dict(os.environ, {"_PYI_APPLICATION_HOME_DIR": r"C:\\x\\_MEI1", "_PYI_ARCHIVE_FILE": "a",
+                                          "_PYI_PARENT_PROCESS_LEVEL": "1", "_MEIPASS2": "b"}):
+            env = updater.clean_env()
+        self.assertFalse([k for k in env if k.upper().startswith(("_PYI", "_MEIPASS"))])
+        self.assertEqual(env["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+
+
 class BotWiringTests(unittest.TestCase):
     def test_token_roundtrip_and_commands(self):
         tmp = tempfile.mkdtemp(prefix="musiclib-cfg-")
