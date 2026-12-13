@@ -254,6 +254,10 @@ class DuplicatesTab(QWidget):
         right = QWidget(); rl = QVBoxLayout(right); rl.setContentsMargins(0, 0, 0, 0)
         self.reason = QLabel(); self.reason.setWordWrap(True)
         rl.addWidget(self.reason)
+        tip = QLabel("Double-click a copy to play it. Double-click another copy while it plays: it continues at "
+                     "the same moment, so you can hear the difference (e.g. a censored version).")
+        tip.setWordWrap(True); tip.setStyleSheet("color:#a7a7a7")
+        rl.addWidget(tip)
         self.table = QTableWidget()
         setup_table(self.table, self.COLS, None)
         self.table.itemSelectionChanged.connect(self._show_cover)
@@ -268,7 +272,8 @@ class DuplicatesTab(QWidget):
             ("Keep the selected file, remove the others", self._keep_selected, "Others go to quarantine when you consolidate."),
             ("These are NOT duplicates (keep all)", self._ignore, "The group is left alone."),
             ("Undecide", self._undecide, ""),
-            ("Play selected file", self._play, "Opens it in your default player."),
+            ("▶  Play selected copy", self._play, "Plays it in Tarab. Switch to another copy while it plays and "
+                                                   "it continues at the same moment, so you can compare them."),
             ("Show in folder", self._reveal, ""),
         ]:
             b = QPushButton(text); b.setToolTip(tip); b.clicked.connect(fn); btns.addWidget(b)
@@ -430,8 +435,14 @@ class DuplicatesTab(QWidget):
 
     def _play(self):
         p = self._selected_path()
-        if p:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(p))
+        if not p:
+            return
+        bar = self.main.player_bar
+        same_group = bool(self.current and bar.current and
+                          any(norm_path(x) == norm_path(bar.current) for x in self.current.paths))
+        n = next((i for i, x in enumerate(self.current.paths) if norm_path(x) == norm_path(p)), 0) + 1 \
+            if self.current else 1
+        bar.play_file(p, context=f"Comparing duplicates: copy {n}", keep_position=same_group)
 
     def _reveal(self):
         p = self._selected_path()
@@ -663,6 +674,8 @@ class PlaylistsTab(QWidget):
         self.path = QLabel(); self.path.setWordWrap(True); self.path.setStyleSheet("color:#a7a7a7")
         cv.addWidget(self.path)
         hb = QHBoxLayout()
+        play = QPushButton("▶  Play"); play.setProperty("primary", True); play.clicked.connect(lambda: self._play_from(0))
+        hb.addWidget(play)
         for text, fn, tip in [
                 ("Rename…", self._rename, ""), ("Delete playlist", self._delete, "Moves the playlist file to "
                                                                                   "quarantine when you save."),
@@ -697,6 +710,7 @@ class PlaylistsTab(QWidget):
         self.songs.setDragDropMode(QAbstractItemView.InternalMove)
         self.songs.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.songs.model().rowsMoved.connect(self._sync_order)
+        self.songs.itemDoubleClicked.connect(lambda it: self._play_from(self.songs.row(it)))
         right.addWidget(self.songs, 1)
 
         row = QHBoxLayout()
@@ -789,15 +803,8 @@ class PlaylistsTab(QWidget):
             if not t:
                 it.setForeground(QBrush(QColor("#ff8a80")))
             self.songs.addItem(it)
-        img = None
-        if pl.new_cover:
-            img = QImage.fromData(pl.new_cover[0])
-        elif not pl.remove_cover and pl.cover_path():
-            img = QImage(long_path(pl.cover_path()))
-        if img is not None and not img.isNull():
-            self.cover.setPixmap(QPixmap.fromImage(img).scaled(176, 176, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        else:
-            self.cover.setText("no cover")
+        from .gui_shell import cover_pixmap, playlist_image
+        self.cover.setPixmap(cover_pixmap(pl.name, 176, playlist_image(pl)))
 
     def _changed(self):
         self._fill_list(self.list.currentRow())
@@ -903,6 +910,14 @@ class PlaylistsTab(QWidget):
         for r in rows:
             del self.cur.entries[r]
         self._changed()
+
+    def _play_from(self, row: int):
+        if not self.cur or not self.cur.entries:
+            return
+        paths = [p for p in self.cur.entries if os.path.exists(long_path(p))]
+        target = self.cur.entries[row] if 0 <= row < len(self.cur.entries) else None
+        idx = next((i for i, p in enumerate(paths) if target and norm_path(p) == norm_path(target)), 0)
+        self.main.player_bar.play_queue(paths, idx, context=f"Playlist: {self.cur.name}")
 
     def _remove_from_library(self):
         if not self.cur or not self.main.lib:
@@ -1121,7 +1136,7 @@ class QuarantineTab(QWidget):
             msg += (f"\n\nNote: {len(newer)} newer batch(es) exist. Undo those first if they touched the same files; "
                     "anything that cannot be moved back safely is skipped and reported.")
         if QMessageBox.question(self, "Undo", msg) == QMessageBox.Yes:
-            self.main.run_bg(ops.undo_journal, self.main.lib.root, j["id"],
+            self.main.run_bg(ops.undo_journal, self.main.lib.root, j["id"], moves_files=True,
                              on_done=lambda probs: self.main.after_apply(
                                  "Undo finished." + ("\n\nSkipped:\n" + "\n".join(probs[:20]) if probs else "")))
 
@@ -1154,9 +1169,18 @@ class MainWindow(QMainWindow):
         for key, _ in shell.Sidebar.PAGES:
             self.stack.addWidget(self.pages[key])
         self.sidebar.nav.currentRowChanged.connect(self._nav)
-        body = QWidget(); hl = QHBoxLayout(body); hl.setContentsMargins(0, 0, 0, 0); hl.setSpacing(0)
+        self.body = QWidget(); hl = QHBoxLayout(self.body); hl.setContentsMargins(0, 0, 0, 0); hl.setSpacing(0)
         hl.addWidget(self.sidebar); hl.addWidget(self.stack, 1)
-        self.setCentralWidget(body)
+        from .player import NowPlayingBar
+        self.player_bar = NowPlayingBar(self)
+        central = QWidget(); cv = QVBoxLayout(central); cv.setContentsMargins(0, 0, 0, 0); cv.setSpacing(0)
+        cv.addWidget(self.body, 1); cv.addWidget(self.player_bar)
+        self.setCentralWidget(central)
+        from PySide6.QtGui import QKeySequence, QShortcut
+        for key in (Qt.Key_Space, Qt.Key_MediaTogglePlayPause, Qt.Key_MediaPlay):
+            sc = QShortcut(QKeySequence(key), self); sc.activated.connect(self.player_bar.toggle)
+        QShortcut(QKeySequence(Qt.Key_MediaNext), self).activated.connect(self.player_bar.next)
+        QShortcut(QKeySequence(Qt.Key_MediaPrevious), self).activated.connect(self.player_bar.prev)
         self.sidebar.nav.setCurrentRow(0)
         self.progress = QProgressBar(); self.progress.setMaximumWidth(300); self.progress.hide()
         self.statusBar().addPermanentWidget(self.progress)
@@ -1245,8 +1269,11 @@ class MainWindow(QMainWindow):
             pt._import_folder()
 
     # background runner ------------------------------------------------------
-    def run_bg(self, fn, *args, on_done=None):
-        self.setEnabled(False)
+    def run_bg(self, fn, *args, on_done=None, moves_files: bool = False, moved: dict | None = None):
+        """Run fn in the background. moves_files: let the player release the song it has open first."""
+        if moves_files:
+            self.player_bar.release()
+        self.body.setEnabled(False)
         self.progress.show(); self.progress.setRange(0, 0)
         th = QThread(self)
         w = _Worker(fn, *args)
@@ -1261,7 +1288,9 @@ class MainWindow(QMainWindow):
             th.quit(); th.wait()
             self._threads.remove((th, w, relay))
             relay.deleteLater()
-            self.setEnabled(True); self.progress.hide()
+            self.body.setEnabled(True); self.progress.hide()
+            if moves_files:
+                self.player_bar.resume_after_release(moved)
 
         def ok(res):
             finish()
@@ -1385,7 +1414,8 @@ class MainWindow(QMainWindow):
         d = PlanDialog(plan, self)
         if d.exec() != QDialog.Accepted:
             return
-        self.run_bg(ops.apply_plan, plan, on_done=lambda jid: self.after_apply(
+        moved = {norm_path(o.src): o.dst for o in plan.ops if o.kind == "move" and o.category != "quarantine"}
+        self.run_bg(ops.apply_plan, plan, moves_files=True, moved=moved, on_done=lambda jid: self.after_apply(
             f"Done. {len(plan.ops)} change(s) applied.\nUndo log entry: {jid}"))
 
     def after_apply(self, message):

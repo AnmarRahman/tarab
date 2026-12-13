@@ -441,7 +441,7 @@ def download_from_youtube(main, current_playlist: str | None, has_unsaved: bool)
         if dlg.exec() != QDialog.Accepted:
             svc.cancel(prop.id)
             return
-        main.run_bg(lambda progress=None: svc.apply(prop.id),
+        main.run_bg(lambda progress=None: svc.apply(prop.id), moves_files=True,
                     on_done=lambda res: main.after_apply(f"Done. Undo log entry: {res[0]}"))
 
     main.run_bg(work, on_done=prepared)

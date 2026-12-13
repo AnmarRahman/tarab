@@ -4,3 +4,4 @@ Send2Trash>=1.8
 discord.py>=2.4
 truststore>=0.9
 certifi
+PySide6-Addons>=6.8

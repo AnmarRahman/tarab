@@ -64,6 +64,12 @@ with search; play, add to a playlist, remove), **Playlists** (your playlists as 
 **Clean up** (Overview, Duplicates, Organise folders, Quarantine & Undo) and **Settings** (music folder, adding
 music, updates, Discord bot). Tarab reopens your music folder by itself the next time it starts.
 
+**Listening:** double-click any song (Songs, a playlist, Recently added) to play it in the bar at the bottom:
+play/pause (also the space bar and your keyboard's media keys), previous/next, shuffle, seek and volume. A
+playlist's **Play** button plays it from the top. In **Clean up → Duplicates**, double-click one copy, then
+another: the second continues at the same moment, so you can hear which one is censored or worse. Playlists
+without their own cover picture show a mosaic of their songs' album art.
+
 
 1. **Settings → Choose music folder…** and choose your music root, for example `C:\Users\<you>\Desktop\MUSIC`.
    The app scans every subfolder. Each folder that contains audio files counts as a playlist, and

@@ -1,0 +1,333 @@
+"""The built-in player: a 'now playing' bar at the bottom of the window (Qt Multimedia).
+
+Playing never changes a file. Before Tarab moves files (apply, undo, quarantine), release() lets go
+of the current file, because Windows won't move a file another program has open.
+"""
+from __future__ import annotations
+
+import os
+import random
+
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget
+
+from PySide6.QtCore import QPointF, QSize
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap, QPolygonF
+
+from .util import norm_path
+
+
+def _mmss(ms: int) -> str:
+    s = max(0, int(ms // 1000))
+    return f"{s // 60}:{s % 60:02d}"
+
+
+def _icon(kind: str, color: str = "#b3b3b3", size: int = 64) -> QIcon:
+    """Simple media icons drawn in code (emoji glyphs look different on every PC)."""
+    pm = QPixmap(size, size); pm.fill(QColor(0, 0, 0, 0))
+    p = QPainter(pm); p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(QColor(0, 0, 0, 0)); p.setBrush(QColor(color))
+    u = size / 64
+
+    def tri(x0, x1, y0=14, y1=50, left=False):
+        a, b = (x1, x0) if left else (x0, x1)
+        p.drawPolygon(QPolygonF([QPointF(a * u, y0 * u), QPointF(b * u, 32 * u), QPointF(a * u, y1 * u)]))
+    if kind == "play":
+        tri(20, 50)
+    elif kind == "pause":
+        p.drawRoundedRect(18 * u, 14 * u, 10 * u, 36 * u, 2 * u, 2 * u)
+        p.drawRoundedRect(36 * u, 14 * u, 10 * u, 36 * u, 2 * u, 2 * u)
+    elif kind == "next":
+        tri(16, 44); p.drawRect(44 * u, 14 * u, 6 * u, 36 * u)
+    elif kind == "prev":
+        tri(20, 48, left=True); p.drawRect(14 * u, 14 * u, 6 * u, 36 * u)
+    elif kind == "shuffle":
+        from PySide6.QtGui import QPen
+        p.setPen(QPen(QColor(color), 5 * u)); p.setBrush(QColor(0, 0, 0, 0))
+        path = QPainterPath(); path.moveTo(12 * u, 20 * u); path.cubicTo(30 * u, 20 * u, 32 * u, 44 * u, 50 * u, 44 * u)
+        p.drawPath(path)
+        path = QPainterPath(); path.moveTo(12 * u, 44 * u); path.cubicTo(30 * u, 44 * u, 32 * u, 20 * u, 50 * u, 20 * u)
+        p.drawPath(path)
+        p.setPen(QColor(0, 0, 0, 0)); p.setBrush(QColor(color))
+        for y in (20, 44):
+            p.drawPolygon(QPolygonF([QPointF(48 * u, (y - 7) * u), QPointF(56 * u, y * u), QPointF(48 * u, (y + 7) * u)]))
+    p.end()
+    return QIcon(pm)
+
+try:
+    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+    AVAILABLE = True
+except Exception:   # Qt add-ons missing: fall back to the default Windows player
+    AVAILABLE = False
+
+
+class _Seek(QSlider):
+    """A slider that jumps to where you click."""
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and self.maximum() > 0:
+            v = self.minimum() + (self.maximum() - self.minimum()) * e.position().x() / max(1, self.width())
+            self.setValue(int(v))
+            self.sliderMoved.emit(int(v))
+        super().mousePressEvent(e)
+
+
+class NowPlayingBar(QWidget):
+    track_changed = Signal(str)
+
+    def __init__(self, main):
+        super().__init__()
+        self.main = main
+        self.setObjectName("player")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setFixedHeight(84)
+        self.queue: list[str] = []
+        self.index = -1
+        self.context = ""
+        self.shuffle = False
+        self._released_at: tuple[str, int, bool] | None = None
+        self._seeking = False
+
+        lay = QHBoxLayout(self); lay.setContentsMargins(14, 8, 18, 8); lay.setSpacing(14)
+        # left: what's playing
+        left = QHBoxLayout(); left.setSpacing(12)
+        self.art = QLabel(); self.art.setFixedSize(58, 58)
+        self.art.setStyleSheet("background:#282828; border-radius:4px")
+        left.addWidget(self.art)
+        tv = QVBoxLayout(); tv.setSpacing(2); tv.addStretch(1)
+        self.title = QLabel("Nothing playing"); self.title.setStyleSheet("font-weight:600")
+        self.artist = QLabel(""); self.artist.setStyleSheet("color:#a7a7a7; font-size:9pt")
+        self.where = QLabel(""); self.where.setStyleSheet("color:#7a7a7a; font-size:8pt")
+        for w in (self.title, self.artist, self.where):
+            w.setMaximumWidth(300)
+            tv.addWidget(w)
+        tv.addStretch(1)
+        left.addLayout(tv)
+        lw = QWidget(); lw.setLayout(left); lw.setFixedWidth(380)
+        lay.addWidget(lw)
+        # centre: controls and position
+        mid = QVBoxLayout(); mid.setSpacing(4)
+        ctr = QHBoxLayout(); ctr.setSpacing(10); ctr.addStretch(1)
+        self.shuffle_btn = self._btn("shuffle", "Shuffle", self._toggle_shuffle, 34)
+        self.prev_btn = self._btn("prev", "Previous", self.prev, 34)
+        self.play_btn = self._btn("play", "Play / pause (space)", self.toggle, 40)
+        self.play_btn.setObjectName("playbtn")
+        self.next_btn = self._btn("next", "Next", self.next, 34)
+        for b in (self.shuffle_btn, self.prev_btn, self.play_btn, self.next_btn):
+            ctr.addWidget(b)
+        ctr.addStretch(1)
+        mid.addLayout(ctr)
+        pos = QHBoxLayout()
+        self.t_now = QLabel("0:00"); self.t_now.setStyleSheet("color:#a7a7a7; font-size:8.5pt")
+        self.t_all = QLabel("0:00"); self.t_all.setStyleSheet("color:#a7a7a7; font-size:8.5pt")
+        self.seek = _Seek(Qt.Horizontal); self.seek.setRange(0, 0)
+        self.seek.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
+        self.seek.sliderReleased.connect(self._seek_done)
+        self.seek.sliderMoved.connect(self._seek_to)
+        pos.addWidget(self.t_now); pos.addWidget(self.seek, 1); pos.addWidget(self.t_all)
+        mid.addLayout(pos)
+        lay.addLayout(mid, 1)
+        # right: volume
+        right = QHBoxLayout()
+        right.addWidget(QLabel("🔈"))
+        self.vol = QSlider(Qt.Horizontal); self.vol.setRange(0, 100); self.vol.setFixedWidth(110)
+        right.addWidget(self.vol)
+        rw = QWidget(); rw.setLayout(right); rw.setFixedWidth(160)
+        lay.addWidget(rw)
+
+        self.player = None
+        if AVAILABLE:
+            self.player = QMediaPlayer(self)
+            self.audio = QAudioOutput(self)
+            self.player.setAudioOutput(self.audio)
+            vol = int(main.settings.value("volume", 70))
+            self.vol.setValue(vol)
+            self.audio.setVolume(vol / 100)
+            self.vol.valueChanged.connect(self._volume)
+            self.player.positionChanged.connect(self._pos)
+            self.player.durationChanged.connect(self._dur)
+            self.player.playbackStateChanged.connect(self._state)
+            self.player.mediaStatusChanged.connect(self._status)
+            self.player.errorOccurred.connect(self._error)
+        else:
+            self.vol.setEnabled(False)
+        self._sync_buttons()
+
+    def _btn(self, kind, tip, fn, size):
+        b = QPushButton(); b.setToolTip(tip); b.clicked.connect(fn)
+        b.setIcon(_icon(kind, "#000000" if kind == "play" else "#b3b3b3"))
+        b.setIconSize(QSize(int(size * 0.55), int(size * 0.55)))
+        b.setFixedSize(size, size); b.setObjectName("pbtn")
+        return b
+
+    # ------------------------------------------------------------------ public
+    @property
+    def current(self) -> str | None:
+        return self.queue[self.index] if 0 <= self.index < len(self.queue) else None
+
+    def play_queue(self, paths: list[str], index: int = 0, context: str = "", start_ms: int = 0):
+        paths = [p for p in paths if p]
+        if not paths:
+            return
+        if not AVAILABLE:
+            try:
+                os.startfile(paths[index])  # noqa: S606
+            except OSError:
+                pass
+            return
+        self.queue, self.index, self.context = list(paths), max(0, min(index, len(paths) - 1)), context
+        self._load(start_ms)
+
+    def play_file(self, path: str, context: str = "", keep_position: bool = False):
+        """Play one file. keep_position: start where the current song is (to compare duplicates)."""
+        start = self.player.position() if (AVAILABLE and keep_position and self.current) else 0
+        self.play_queue([path], 0, context, start_ms=start)
+
+    def toggle(self):
+        if not self.player:
+            return
+        if self.player.playbackState() == QMediaPlayer.PlayingState:
+            self.player.pause()
+        elif self.current:
+            if self._released_at:
+                self._restore()
+            self.player.play()
+
+    def next(self):
+        if not self.queue:
+            return
+        if self.shuffle and len(self.queue) > 1:
+            choices = [i for i in range(len(self.queue)) if i != self.index]
+            self.index = random.choice(choices)
+        elif self.index + 1 < len(self.queue):
+            self.index += 1
+        else:
+            self.player.stop()
+            return
+        self._load()
+
+    def prev(self):
+        if not self.queue:
+            return
+        if self.player.position() > 3000 or self.index == 0:
+            self.player.setPosition(0)
+            return
+        self.index -= 1
+        self._load()
+
+    def release(self):
+        """Let go of the open file so Tarab (or the bot) can move it; remembers where it was."""
+        if not self.player or not self.current:
+            return
+        playing = self.player.playbackState() == QMediaPlayer.PlayingState
+        self._released_at = (self.current, self.player.position(), playing)
+        self.player.stop()
+        self.player.setSource(QUrl())
+
+    def resume_after_release(self, moved: dict[str, str] | None = None):
+        """After files moved: pick up the same song (at its new place) if it still exists."""
+        if not self._released_at:
+            return
+        path, pos, playing = self._released_at
+        if moved:
+            path = moved.get(norm_path(path), path)
+            self.queue = [moved.get(norm_path(p), p) for p in self.queue]
+        if not os.path.exists(path):
+            self._released_at = None
+            self.queue, self.index = [], -1
+            self.title.setText("Nothing playing"); self.artist.setText(""); self.where.setText("")
+            self.art.clear(); self.seek.setRange(0, 0); self.t_now.setText("0:00"); self.t_all.setText("0:00")
+            return
+        self._restore(path, pos, playing)
+
+    # ------------------------------------------------------------------ internals
+    def _restore(self, path=None, pos=None, playing=False):
+        rp, rpos, rplaying = self._released_at or (self.current, 0, False)
+        path = path or rp
+        pos = rpos if pos is None else pos
+        self._released_at = None
+        self.player.setSource(QUrl.fromLocalFile(path))
+        self.player.setPosition(pos)
+        if playing or rplaying:
+            self.player.play()
+
+    def _load(self, start_ms: int = 0):
+        path = self.current
+        if not path:
+            return
+        self._released_at = None
+        self.player.setSource(QUrl.fromLocalFile(path))
+        if start_ms:
+            self._pending_start = start_ms
+        else:
+            self._pending_start = 0
+        self.player.play()
+        self._show_info(path)
+        self.track_changed.emit(path)
+
+    def _show_info(self, path: str):
+        lib = self.main.lib
+        t = lib.track(path) if lib else None
+        title = (t.title if t and t.title else os.path.splitext(os.path.basename(path))[0])
+        self.title.setText(_elide(title, 40)); self.title.setToolTip(path)
+        self.artist.setText(_elide(t.display_artist if t else "", 48))
+        self.where.setText(_elide(self.context, 52))
+        from .gui_shell import song_art
+        from PySide6.QtGui import QPixmap
+        art = song_art(path)
+        if art is not None:
+            self.art.setPixmap(QPixmap.fromImage(art).scaled(58, 58, Qt.KeepAspectRatioByExpanding,
+                                                             Qt.SmoothTransformation))
+        else:
+            self.art.clear()
+
+    def _status(self, st):
+        if st == QMediaPlayer.LoadedMedia and getattr(self, "_pending_start", 0):
+            self.player.setPosition(self._pending_start)
+            self._pending_start = 0
+        if st == QMediaPlayer.EndOfMedia:
+            self.next()
+
+    def _error(self, *_):
+        if self.player.error() != QMediaPlayer.NoError:
+            self.where.setText("Can't play this file: " + _elide(self.player.errorString(), 60))
+
+    def _pos(self, ms):
+        if not self._seeking:
+            self.seek.setValue(ms)
+        self.t_now.setText(_mmss(ms))
+
+    def _dur(self, ms):
+        self.seek.setRange(0, ms)
+        self.t_all.setText(_mmss(ms))
+
+    def _seek_to(self, v):
+        self.t_now.setText(_mmss(v))
+
+    def _seek_done(self):
+        self._seeking = False
+        if self.player:
+            self.player.setPosition(self.seek.value())
+
+    def _state(self, _st):
+        self._sync_buttons()
+
+    def _volume(self, v):
+        self.audio.setVolume(v / 100)
+        self.main.settings.setValue("volume", v)
+
+    def _toggle_shuffle(self):
+        self.shuffle = not self.shuffle
+        self._sync_buttons()
+
+    def _sync_buttons(self):
+        playing = bool(self.player) and self.player.playbackState() == QMediaPlayer.PlayingState
+        self.play_btn.setIcon(_icon("pause" if playing else "play", "#000000"))
+        self.shuffle_btn.setIcon(_icon("shuffle", "#1DB954" if self.shuffle else "#b3b3b3"))
+        for b in (self.prev_btn, self.next_btn, self.play_btn, self.shuffle_btn):
+            b.setEnabled(bool(self.player))
+
+
+def _elide(text: str, n: int) -> str:
+    text = text or ""
+    return text if len(text) <= n else text[: n - 1] + "…"

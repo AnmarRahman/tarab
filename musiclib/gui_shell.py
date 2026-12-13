@@ -100,6 +100,16 @@ QMenu::item {{ padding: 6px 18px; border-radius: 4px; }}
 QMenu::item:selected {{ background: #3a3a3a; }}
 QToolTip {{ background: #282828; color: {TEXT}; border: 1px solid #3a3a3a; padding: 4px; }}
 QStatusBar {{ background: #000; color: {SUBTLE}; }}
+QWidget#player {{ background: #000000; border-top: 1px solid #1f1f1f; }}
+QPushButton#pbtn {{ background: transparent; border: none; font-size: 15pt; color: {SUBTLE}; padding: 0; }}
+QPushButton#pbtn:hover {{ color: {TEXT}; }}
+QPushButton#playbtn {{ background: #ffffff; color: #000000; border: none; border-radius: 20px; font-size: 14pt;
+    padding: 0; }}
+QPushButton#playbtn:hover {{ background: #f0f0f0; }}
+QSlider::groove:horizontal {{ height: 4px; background: #4d4d4d; border-radius: 2px; }}
+QSlider::sub-page:horizontal {{ background: #ffffff; border-radius: 2px; }}
+QSlider::sub-page:horizontal:hover {{ background: {ACCENT}; }}
+QSlider::handle:horizontal {{ background: #ffffff; width: 12px; height: 12px; margin: -4px 0; border-radius: 6px; }}
 QSplitter::handle {{ background: #1f1f1f; }}
 """
 
@@ -153,7 +163,62 @@ def cover_pixmap(name: str, size: int, image: QImage | None = None, radius: int 
     return pm
 
 
+_ART: dict[str, QImage | None] = {}   # song path -> its embedded album art (small), read once
+
+
+def song_art(path: str, size: int = 300) -> QImage | None:
+    """The album art embedded in a song file (cached)."""
+    k = norm_path(path)
+    if k not in _ART:
+        img = None
+        try:
+            from .tags import read_cover
+            data = read_cover(path)
+            if data:
+                q = QImage.fromData(data)
+                if not q.isNull():
+                    img = q.scaled(size, size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+        except Exception:
+            img = None
+        _ART[k] = img
+    return _ART[k]
+
+
+def mosaic(paths: list[str], size: int = 300, scan_limit: int = 60) -> QImage | None:
+    """Spotify-style playlist cover from its songs' album art: 4 different covers in a 2x2 grid,
+    or the first cover when there are fewer."""
+    arts, seen = [], set()
+    for p in paths[:scan_limit]:
+        img = song_art(p)
+        if img is None:
+            continue
+        key = bytes(img.scaled(8, 8).constBits())
+        if key in seen:
+            continue
+        seen.add(key)
+        arts.append(img)
+        if len(arts) == 4:
+            break
+    if not arts:
+        return None
+    out = QImage(size, size, QImage.Format_ARGB32)
+    out.fill(QColor("#282828"))
+    p = QPainter(out)
+    p.setRenderHint(QPainter.SmoothPixmapTransform)
+    if len(arts) < 4:
+        a = arts[0].scaled(size, size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+        p.drawImage(0, 0, a)
+    else:
+        h = size // 2
+        for i, a in enumerate(arts):
+            a = a.scaled(h, h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+            p.drawImage((i % 2) * h, (i // 2) * h, a)
+    p.end()
+    return out
+
+
 def playlist_image(pl) -> QImage | None:
+    """The playlist's own cover picture if it has one, else a mosaic of its songs' album art."""
     if getattr(pl, "new_cover", None):
         return QImage.fromData(pl.new_cover[0])
     if not getattr(pl, "remove_cover", False):
@@ -162,7 +227,7 @@ def playlist_image(pl) -> QImage | None:
             img = QImage(long_path(c))
             if not img.isNull():
                 return img
-    return None
+    return mosaic(list(pl.entries))
 
 
 def card(title: str | None = None) -> tuple[QFrame, QVBoxLayout]:
@@ -312,11 +377,15 @@ class HomePage(QWidget):
         v.addWidget(label("Recently added", "h2"))
         self.recent = QTableWidget(); _song_table(self.recent)
         self.recent.setFixedHeight(10 * 34 + 40)
-        self.recent.itemDoubleClicked.connect(lambda it: play(self.recent.item(it.row(), 0).data(Qt.UserRole)))
+        self.recent.itemDoubleClicked.connect(self._play_recent)
         v.addWidget(self.recent)
         v.addStretch(1)
         lay = QVBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(page_scroll(inner))
+
+    def _play_recent(self, it):
+        paths = [self.recent.item(r, 0).data(Qt.UserRole) for r in range(self.recent.rowCount())]
+        self.main.player_bar.play_queue(paths, it.row(), context="Recently added")
 
     def refresh(self):
         lib = self.main.lib
@@ -416,7 +485,7 @@ class SongsPage(QWidget):
         v.addLayout(head)
         self.table = QTableWidget(); _song_table(self.table)
         self.table.setSortingEnabled(True)
-        self.table.itemDoubleClicked.connect(lambda it: play(self._path(it.row())))
+        self.table.itemDoubleClicked.connect(lambda it: self._play_row(it.row()))
         v.addWidget(self.table, 1)
         row = QHBoxLayout()
         for text, fn in (("▶  Play", self._play), ("Show in folder", self._reveal),
@@ -448,10 +517,19 @@ class SongsPage(QWidget):
         rows = sorted({i.row() for i in self.table.selectedIndexes()})
         return [self._path(r) for r in rows if not self.table.isRowHidden(r)]
 
+    def _play_row(self, row: int):
+        rows = [r for r in range(self.table.rowCount()) if not self.table.isRowHidden(r)]
+        # (sorting re-orders the table's rows, so row order is what's on screen)
+        paths = [self._path(r) for r in rows]
+        idx = rows.index(row) if row in rows else 0
+        q = self.search.text().strip()
+        self.main.player_bar.play_queue(paths, idx, context="Songs" + (f" matching “{q}”" if q else ""))
+
     def _play(self):
-        s = self._selected()
-        if s:
-            play(s[0])
+        rows = sorted({i.row() for i in self.table.selectedIndexes()})
+        rows = [r for r in rows if not self.table.isRowHidden(r)]
+        self._play_row(rows[0] if rows else next((r for r in range(self.table.rowCount())
+                                                  if not self.table.isRowHidden(r)), -1))
 
     def _reveal(self):
         s = self._selected()
