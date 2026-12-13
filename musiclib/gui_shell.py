@@ -35,7 +35,7 @@ QMainWindow, QDialog, QWidget#page, QScrollArea, QScrollArea > QWidget > QWidget
 QStackedWidget {{ background: {BG}; }}
 QDialog, QMessageBox {{ background: {SURFACE}; }}
 QWidget#sidebar {{ background: #000000; }}
-QLabel#logo {{ font-size: 18pt; font-weight: 700; }}
+QLabel#logo {{ font-family: 'Segoe UI'; font-size: 18pt; font-weight: 700; }}
 QLabel {{ font-family: 'Segoe UI'; }}
 QLabel#h1 {{ font-size: 22pt; font-weight: 700; }}
 QLabel#h2 {{ font-size: 14pt; font-weight: 700; }}
@@ -102,6 +102,29 @@ QMenu::item:selected {{ background: #3a3a3a; }}
 QToolTip {{ background: #282828; color: {TEXT}; border: 1px solid #3a3a3a; padding: 4px; }}
 QStatusBar {{ background: #000; color: {SUBTLE}; }}
 QWidget#player {{ background: #000000; border-top: 1px solid #1f1f1f; }}
+QPushButton#bigplay {{ background: {ACCENT}; border: none; border-radius: 28px; }}
+QPushButton#bigplay:hover {{ background: #3be477; }}
+QPushButton#iconbtn {{ background: transparent; border: none; color: {SUBTLE}; font-size: 18pt; padding: 0; }}
+QPushButton#iconbtn:hover {{ color: {TEXT}; }}
+QPushButton#iconbtn::menu-indicator {{ image: none; width: 0; }}
+QPushButton#pill {{ background: transparent; border: 1px solid #727272; border-radius: 16px; padding: 6px 16px;
+    font-weight: 700; }}
+QPushButton#pill:hover {{ border-color: {TEXT}; }}
+QPushButton#pill::menu-indicator {{ image: none; width: 0; }}
+QPushButton#roundbtn {{ background: rgba(0,0,0,0.45); border: none; border-radius: 15px; font-size: 13pt;
+    font-weight: 700; color: {TEXT}; padding: 0; }}
+QPushButton#roundbtn:hover {{ background: #2a2a2a; }}
+QTreeWidget#tracks {{ background: transparent; border: none; outline: 0; }}
+QTreeWidget#tracks::item {{ border: none; }}
+QTreeWidget#tracks QHeaderView {{ background: transparent; border: none; }}
+QTreeWidget#tracks QHeaderView::section {{ background: transparent; color: {SUBTLE}; border: none;
+    border-bottom: 1px solid #2a2a2a; padding: 6px 8px; font-weight: 500; }}
+QListWidget#library {{ background: transparent; border: none; outline: 0; }}
+QListWidget#library::item {{ padding: 5px 4px; border-radius: 6px; color: {TEXT}; }}
+QListWidget#library::item:hover {{ background: #1a1a1a; }}
+QListWidget#library::item:selected {{ background: #232323; }}
+QPushButton#undo {{ background: transparent; border: none; color: {TEXT}; font-weight: 700; padding: 2px 10px; }}
+QPushButton#undo:hover {{ color: {ACCENT}; }}
 QPushButton#pbtn {{ background: transparent; border: none; font-size: 15pt; color: {SUBTLE}; padding: 0; }}
 QPushButton#pbtn:hover {{ color: {TEXT}; }}
 QPushButton#playbtn {{ background: #ffffff; color: #000000; border: none; border-radius: 20px; font-size: 14pt;
@@ -267,6 +290,18 @@ def play(path: str):
 
 # ====================================================================== sidebar
 class Sidebar(QWidget):
+    def fill_library(self, playlists):
+        self.library.clear()
+        for pl in playlists:
+            if pl.deleted:
+                continue
+            n = len(pl.entries)
+            it = QListWidgetItem(QIcon(cover_pixmap(pl.name, 84, playlist_image(pl), radius=8)),
+                                 f"{pl.name}\nPlaylist · {n} song{'s' if n != 1 else ''}")
+            it.setData(Qt.UserRole, pl.name)
+            it.setToolTip(pl.name)
+            self.library.addItem(it)
+
     PAGES = [("home", "Home"), ("songs", "Songs"), ("playlists", "Playlists"),
              ("cleanup", "Clean up"), ("settings", "Settings")]
 
@@ -296,12 +331,20 @@ class Sidebar(QWidget):
         v.addSpacing(10)
         line = QFrame(); line.setFixedHeight(1); line.setStyleSheet("background:#242424"); v.addWidget(line)
         v.addSpacing(6)
-        b = QPushButton("＋   Create playlist"); b.setObjectName("side"); b.clicked.connect(main.new_playlist)
-        v.addWidget(b)
-        b = QPushButton("↓   YouTube download"); b.setObjectName("side")
-        b.setToolTip("Download a song, album or playlist from YouTube / YouTube Music"); b.clicked.connect(main.download)
-        v.addWidget(b)
-        v.addStretch(1)
+        lib_head = QHBoxLayout()
+        t = label("Your Library"); t.setStyleSheet(f"color:{SUBTLE}; font-weight:700; font-size:10.5pt")
+        lib_head.addWidget(t); lib_head.addStretch(1)
+        b = QPushButton("+"); b.setObjectName("roundbtn"); b.setFixedSize(30, 30); b.setToolTip("Create playlist")
+        b.clicked.connect(main.new_playlist); lib_head.addWidget(b)
+        b = QPushButton("↓"); b.setObjectName("roundbtn"); b.setFixedSize(30, 30)
+        b.setToolTip("Search or download from YouTube / YouTube Music"); b.clicked.connect(main.download)
+        lib_head.addWidget(b)
+        v.addLayout(lib_head)
+        self.library = QListWidget(); self.library.setObjectName("library")
+        self.library.setIconSize(QSize(42, 42))
+        self.library.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.library.itemClicked.connect(lambda it: main.open_playlist(it.data(Qt.UserRole)))
+        v.addWidget(self.library, 1)
         self.folder = label("No music folder yet", "subtle", wrap=True)
         self.folder.setStyleSheet(f"color:{SUBTLE}; font-size:9pt")
         v.addWidget(self.folder)
@@ -378,17 +421,21 @@ class HomePage(QWidget):
         self.grid.setFixedHeight(2 * (140 + 74) + 16)
         v.addWidget(self.grid)
         v.addWidget(label("Recently added", "h2"))
-        self.recent = QTableWidget(); _song_table(self.recent)
-        self.recent.setFixedHeight(10 * 34 + 40)
-        self.recent.itemDoubleClicked.connect(self._play_recent)
+        from .gui_tracks import TrackTable
+        self.recent = TrackTable(main)
+        self.recent.setFixedHeight(10 * 56 + 36)
+        self.recent.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.recent.play_requested.connect(self._play_recent)
+        self.recent.menu_requested.connect(lambda pos: self.recent.selected_rows() and track_menu(
+            main, self.recent.selected_paths(), lambda: self._play_recent(self.recent.selected_rows()[0]),
+            self).exec(pos))
         v.addWidget(self.recent)
         v.addStretch(1)
         lay = QVBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(page_scroll(inner))
 
-    def _play_recent(self, it):
-        paths = [self.recent.item(r, 0).data(Qt.UserRole) for r in range(self.recent.rowCount())]
-        self.main.player_bar.play_queue(paths, it.row(), context="Recently added")
+    def _play_recent(self, row: int):
+        self.main.player_bar.play_queue(self.recent.paths(), row, context="Recently added")
 
     def refresh(self):
         lib = self.main.lib
@@ -398,7 +445,7 @@ class HomePage(QWidget):
             self.sub.setText("Open your music folder in Settings to get started.")
             for k in self.stat_labels.values():
                 k.setText("–")
-            self.grid.clear(); self.recent.setRowCount(0); self.notice.setText("")
+            self.grid.clear(); self.recent.clear(); self.notice.setText("")
             return
         self.sub.setText(lib.root)
         tracks = list(lib.tracks.values())
@@ -419,7 +466,8 @@ class HomePage(QWidget):
                             f"<a href='#' style='color:{ACCENT}'>Open Clean up</a>" if bits else "")
         self.grid.fill(pls, limit=12)
         recent = sorted(tracks, key=lambda t: -t.mtime)[:10]
-        _fill_songs(self.recent, recent)
+        self.recent.fill(track_rows(lib, recent))
+        self.recent.set_playing(self.main.player_bar.current)
 
 
 # ====================================================================== songs
@@ -470,112 +518,93 @@ def _fill_songs(t: QTableWidget, tracks):
             t.setItem(r, c, it)
 
 
+def track_rows(lib, paths_or_tracks) -> list[dict]:
+    rows = []
+    for t in paths_or_tracks:
+        if isinstance(t, str):
+            tr = lib.track(t) if lib else None
+            if tr is None:
+                rows.append({"path": t, "title": os.path.basename(t), "artist": "missing file", "missing": True})
+                continue
+            t = tr
+        rows.append({"path": t.path, "title": t.title or os.path.splitext(t.name)[0], "artist": t.display_artist or "",
+                     "album": t.album or "", "duration": t.duration})
+    return rows
+
+
+def track_menu(main, paths: list[str], play_cb, parent=None):
+    """Right-click menu for songs (Songs page, Home): play, add to playlist, show, remove."""
+    from PySide6.QtWidgets import QMenu
+    pt = main.playlists
+    m = QMenu(parent)
+    m.addAction("▶  Play", play_cb)
+    sub = m.addMenu("Add to playlist")
+    sub.addAction("＋ New playlist…", lambda: pt.add_paths_to(None, paths))
+    sub.addSeparator()
+    for pl in pt.playlists:
+        if not pl.deleted:
+            sub.addAction(pl.name, lambda pl=pl: pt.add_paths_to(pl, paths))
+    m.addSeparator()
+    m.addAction("Show in folder", lambda: reveal(paths[0]))
+    m.addAction("Remove from library…", lambda: pt.remove_from_library(paths))
+    return m
+
+
 class SongsPage(QWidget):
     def __init__(self, main):
         super().__init__()
+        from .gui_tracks import TrackTable
         self.main = main
         styled_page(self)
-        v = QVBoxLayout(self); v.setContentsMargins(32, 28, 32, 20); v.setSpacing(12)
-        head = QHBoxLayout()
+        v = QVBoxLayout(self); v.setContentsMargins(24, 24, 24, 8); v.setSpacing(12)
+        head = FlowLayout()
         head.addWidget(label("Songs", "h1"))
-        self.count = label("", "subtle"); head.addWidget(self.count, 0, Qt.AlignBottom)
-        head.addStretch(1)
+        self.count = label("", "subtle"); head.addWidget(self.count)
+        v.addLayout(head)
+        row = QHBoxLayout()
+        self.play_btn = QPushButton(); self.play_btn.setObjectName("bigplay"); self.play_btn.setFixedSize(56, 56)
+        from .player import _icon
+        self.play_btn.setIcon(_icon("play", "#000000")); self.play_btn.setIconSize(QSize(22, 22))
+        self.play_btn.setToolTip("Play all"); self.play_btn.clicked.connect(lambda: self._play_row(0))
+        row.addWidget(self.play_btn)
+        row.addStretch(1)
         self.search = QLineEdit(); self.search.setObjectName("search")
         self.search.setPlaceholderText("🔍  Search title, artist or album")
         self.search.setMinimumWidth(160); self.search.setMaximumWidth(340)
-        self.search.textChanged.connect(self._filter)
-        head.addWidget(self.search)
-        v.addLayout(head)
-        self.table = QTableWidget(); _song_table(self.table)
-        self.table.setSortingEnabled(True)
-        self.table.itemDoubleClicked.connect(lambda it: self._play_row(it.row()))
-        v.addWidget(self.table, 1)
-        row = FlowLayout()
-        for text, fn in (("▶  Play", self._play), ("Show in folder", self._reveal),
-                         ("＋  Add to playlist…", self._add_to_playlist)):
-            b = QPushButton(text); b.clicked.connect(fn); row.addWidget(b)
-        row.addStretch(1)
-        b = danger(QPushButton("Remove from library…")); b.clicked.connect(self._remove); row.addWidget(b)
+        row.addWidget(self.search)
         v.addLayout(row)
+        self.table = TrackTable(main)
+        self.table.setSortingEnabled(True)
+        self.table.sortByColumn(-1, Qt.AscendingOrder)
+        self.table.play_requested.connect(self._play_row)
+        self.table.menu_requested.connect(self._menu)
+        self.search.textChanged.connect(self.table.filter)
+        v.addWidget(self.table, 1)
 
     def refresh(self):
         lib = self.main.lib
         tracks = sorted(lib.tracks.values(), key=lambda t: ((t.display_artist or "").casefold(),
                                                            (t.album or "").casefold(), t.track_no,
                                                            (t.title or t.name).casefold())) if lib else []
-        _fill_songs(self.table, tracks)
-        self.count.setText(f"   {len(tracks):,} songs")
-        self._filter(self.search.text())
-
-    def _filter(self, text):
-        key = text.casefold().strip()
-        for r in range(self.table.rowCount()):
-            hay = " ".join(self.table.item(r, c).text().casefold() for c in (0, 1, 2))
-            self.table.setRowHidden(r, bool(key) and key not in hay)
-
-    def _path(self, row) -> str:
-        return self.table.item(row, 0).data(Qt.UserRole)
-
-    def _selected(self) -> list[str]:
-        rows = sorted({i.row() for i in self.table.selectedIndexes()})
-        return [self._path(r) for r in rows if not self.table.isRowHidden(r)]
+        self.table.fill(track_rows(lib, tracks))
+        self.table.filter(self.search.text())
+        self.table.set_playing(self.main.player_bar.current)
+        self.count.setText(f"{len(tracks):,} songs")
 
     def _play_row(self, row: int):
-        rows = [r for r in range(self.table.rowCount()) if not self.table.isRowHidden(r)]
-        # (sorting re-orders the table's rows, so row order is what's on screen)
-        paths = [self._path(r) for r in rows]
-        idx = rows.index(row) if row in rows else 0
+        visible = self.table.paths(visible_only=True)
+        if not visible:
+            return
+        target = self.table.path_at(row)
+        idx = visible.index(target) if target in visible else 0
         q = self.search.text().strip()
-        self.main.player_bar.play_queue(paths, idx, context="Songs" + (f" matching “{q}”" if q else ""))
+        self.main.player_bar.play_queue(visible, idx, context="Songs" + (f" matching “{q}”" if q else ""))
 
-    def _play(self):
-        rows = sorted({i.row() for i in self.table.selectedIndexes()})
-        rows = [r for r in rows if not self.table.isRowHidden(r)]
-        self._play_row(rows[0] if rows else next((r for r in range(self.table.rowCount())
-                                                  if not self.table.isRowHidden(r)), -1))
-
-    def _reveal(self):
-        s = self._selected()
-        if s:
-            reveal(s[0])
-
-    def _add_to_playlist(self):
-        paths = self._selected()
-        if not paths:
-            QMessageBox.information(self, "Add to playlist", "Select one or more songs first.")
-            return
-        pt = self.main.playlists
-        names = [p.name for p in pt.playlists if not p.deleted]
-        new = "＋ New playlist…"
-        name, ok = QInputDialog.getItem(self, "Add to playlist", f"Add {len(paths)} song(s) to:", [new] + names,
-                                        1 if names else 0, False)
-        if not ok:
-            return
-        if name == new:
-            name, ok = QInputDialog.getText(self, "New playlist", "Name:")
-            if not ok or not name.strip():
-                return
-            from .playlists import EditablePlaylist
-            pt.playlists.append(EditablePlaylist(name=name.strip(), path=None))
-            pl = pt.playlists[-1]
-        else:
-            pl = next(p for p in pt.playlists if p.name == name and not p.deleted)
-        have = {norm_path(p) for p in pl.entries}
-        added = [p for p in paths if norm_path(p) not in have]
-        pl.entries.extend(added)
-        pt._fill_list(pt.playlists.index(pl))
-        if not added:
-            QMessageBox.information(self, "Add to playlist", f"They're all in “{pl.name}” already.")
-            return
-        pt._save()
-
-    def _remove(self):
-        paths = self._selected()
-        if not paths:
-            QMessageBox.information(self, "Remove from library", "Select one or more songs first.")
-            return
-        if self.main.playlists.remove_from_library(paths):
-            self.main.playlists._save()
+    def _menu(self, pos):
+        rows = self.table.selected_rows()
+        if rows:
+            track_menu(self.main, [self.table.path_at(r) for r in rows], lambda: self._play_row(rows[0]),
+                       self).exec(pos)
 
 
 # ====================================================================== playlists
@@ -603,12 +632,9 @@ class PlaylistsPage(QWidget):
         self.stack.addWidget(g)
         # detail: the playlist editor
         d = styled_page(QWidget())
-        dv = QVBoxLayout(d); dv.setContentsMargins(20, 14, 20, 10)
-        top = QHBoxLayout()
-        b = QPushButton("←  All playlists"); b.clicked.connect(self.show_grid); top.addWidget(b)
-        top.addStretch(1)
-        dv.addLayout(top)
-        main.playlists.left_panel.hide()   # the grid is the way to pick a playlist here
+        dv = QVBoxLayout(d); dv.setContentsMargins(0, 0, 0, 0)
+        main.playlists.left_panel.hide()   # the grid / sidebar is the way to pick a playlist here
+        main.playlists.on_back = self.show_grid
         dv.addWidget(main.playlists, 1)
         self.stack.addWidget(d)
         lay = QVBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0)

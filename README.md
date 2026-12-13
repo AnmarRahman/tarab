@@ -64,6 +64,13 @@ with search; play, add to a playlist, remove), **Playlists** (your playlists as 
 **Clean up** (Overview, Duplicates, Organise folders, Quarantine & Undo) and **Settings** (music folder, adding
 music, updates, Discord bot). Tarab reopens your music folder by itself the next time it starts.
 
+**Playlists** look and work like a music streaming app: a big header coloured from the cover, a round
+Play button, Shuffle, **+ Add songs** (search/YouTube, your library, files or a folder from your PC) and
+**•••** (rename, cover, delete). The track list shows # · title with art and artist · album · time; drag
+songs to reorder, right-click for Play / Add to playlist / Remove / Show in folder. Changes save straight
+away; an **Undo** button appears at the bottom after each one. The sidebar's **Your Library** lists all
+playlists.
+
 **Listening:** double-click any song (Songs, a playlist, Recently added) to play it in the bar at the bottom:
 play/pause (also the space bar and your keyboard's media keys), previous/next, shuffle, seek and volume. A
 playlist's **Play** button plays it from the top. In **Clean up → Duplicates**, double-click one copy, then
