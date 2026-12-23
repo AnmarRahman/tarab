@@ -1144,7 +1144,8 @@ class SearchTests(unittest.TestCase):
             url = args[-1]
             if url.startswith("https://music.youtube.com/search"):
                 self.assertIn("q=tems+higher", url)
-                return 0, _json.dumps({"entries": [{"id": "AAAAAAAAAAA", "title": "Higher"},
+                return 0, _json.dumps({"entries": [{"id": "RDAMVMAAAAAAAAAAA", "title": None},
+                                                   {"id": "AAAAAAAAAAA", "title": "Higher"},
                                                    {"id": "BBBBBBBBBBB", "title": "Higher (remix)"}]}), ""
             self.assertEqual(url, "ytsearch5:tems higher")
             return 0, _json.dumps({"entries": [

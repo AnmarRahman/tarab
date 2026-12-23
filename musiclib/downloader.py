@@ -293,11 +293,13 @@ def search(query: str, tools: Tools, limit: int = 5, timeout: float = 90) -> lis
 
     def music():
         url = "https://music.youtube.com/search?q=" + urllib.parse.quote_plus(query) + "#songs"
-        code, out, err = _run(_base_args(tools) + ["-J", "--flat-playlist", "--playlist-items", "1:3", "--", url],
+        code, out, err = _run(_base_args(tools) + ["-J", "--flat-playlist", "--playlist-items", "1:5", "--", url],
                               timeout=timeout)
         if code != 0 or not out.strip():
             errors.append(_explain(err)); return
-        ents = [e for e in (json.loads(out).get("entries") or []) if e and e.get("id")]
+        # songs only: now and then YouTube Music lists a song's radio (id RDAMVM…) first
+        ents = [e for e in (json.loads(out).get("entries") or [])
+                if e and re.fullmatch(r"[\w-]{11}", e.get("id") or "")]
         if not ents:
             return
         top = ents[0]
