@@ -13,6 +13,7 @@ import os
 import sys
 import time
 import traceback
+from dataclasses import dataclass, field
 
 import discord
 from discord import app_commands
@@ -21,10 +22,11 @@ from . import botconfig
 from . import downloader as dl
 from . import jellyfin
 from .ops import LibraryBusy
-from .service import MusicService, PlaylistRef, Proposal, Removal
+from .service import MusicService, PlaylistRef, Proposal, Removal, SongPick, parse_song_list
 
 log = logging.getLogger("musicbot")
 VIEW_TIMEOUT = 24 * 3600
+MAX_SONGS = 20           # songs in one message (a Discord menu holds 25 options)
 COLOR = 0x1DB954
 
 
@@ -66,8 +68,20 @@ class ProposalView(discord.ui.View):
         # Discord allows 25 options per menu: split into up to 4 menus. Each takes several choices, and the
         # choices of all menus (and new playlists) add up.
         self.menus: list[tuple[discord.ui.Select, list[PlaylistRef]]] = []
-        chunks = [pls[i:i + 25] for i in range(0, len(pls), 25)][:4]
-        for n, refs in enumerate(chunks):
+        self.scope: int | None = None       # song list: which song the menus are for (None: all of them)
+        self.scope_sel: discord.ui.Select | None = None
+        first_row = 0
+        if prop.songs:
+            first_row = 1
+            self.scope_sel = discord.ui.Select(row=0, options=[
+                discord.SelectOption(label="Choosing for: all songs", value="all", emoji="🎶")] + [
+                discord.SelectOption(label=f"Choosing for: {i}. {s.entry.title}"[:100], value=str(i - 1),
+                                     description=(s.entry.artist or None) and s.entry.artist[:100])
+                for i, s in enumerate(prop.songs, 1)])
+            self.scope_sel.callback = self._pick_scope
+            self.add_item(self.scope_sel)
+        chunks = [pls[i:i + 25] for i in range(0, len(pls), 25)][:4 - first_row]
+        for n, refs in enumerate(chunks, first_row):
             ph = "Choose playlists (one or more)…" if len(chunks) == 1 else \
                 f"{refs[0].name[:18]} … {refs[-1].name[:18]} (pick one or more)"
             sel = discord.ui.Select(placeholder=ph, row=n, min_values=0, max_values=len(refs), options=[
@@ -92,12 +106,38 @@ class ProposalView(discord.ui.View):
 
     def _sync(self):
         """Tick the chosen playlists in the menus (Discord forgets them otherwise) and set the buttons."""
-        chosen = {r.key for r in self.prop.playlists}
+        chosen = self._chosen()
         for sel, refs in self.menus:
             for opt, ref in zip(sel.options, refs):
                 opt.default = ref.key in chosen
-        self.add_btn.disabled = not self.prop.playlists and not self.prop.items
-        self.clear_btn.disabled = not self.prop.playlists
+        if self.scope_sel:
+            for opt in self.scope_sel.options:
+                opt.default = opt.value == ("all" if self.scope is None else str(self.scope))
+        everything = self.prop.songs or [self.prop]
+        self.add_btn.disabled = not self.prop.items and not any(h.playlists for h in everything)
+        self.clear_btn.disabled = not any(h.playlists for h in self._holders())
+
+    # what the menus act on: the download itself, or (song list) all songs / the one picked at the top
+    def _holders(self) -> list:
+        if not self.prop.songs:
+            return [self.prop]
+        return self.prop.songs if self.scope is None else [self.prop.songs[self.scope]]
+
+    def _chosen(self) -> set[str]:
+        """Playlists ticked in the menus: the ones every song in question goes to."""
+        return set.intersection(*({r.key for r in h.playlists} for h in self._holders()))
+
+    def _change(self, add: list[PlaylistRef] = (), remove: set[str] = frozenset()):
+        for h in self._holders():
+            h.playlists = [r for r in h.playlists if r.key not in remove]
+            h.playlists += [r for r in add if r.key not in {x.key for x in h.playlists}]
+        self._sync()
+
+    async def _pick_scope(self, interaction: discord.Interaction):
+        v = self.scope_sel.values[0]
+        self.scope = None if v == "all" else int(v)
+        self._sync()
+        await interaction.response.edit_message(embed=self.embed(), view=self)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.bot.cfg.get("owner_id"):
@@ -107,30 +147,33 @@ class ProposalView(discord.ui.View):
 
     def embed(self) -> discord.Embed:
         p = self.prop
-        e = discord.Embed(title=p.title[:250], url=p.link.url, color=COLOR,
-                          description="\n".join(self.bot.service.describe(p))[:3900])
+        e = discord.Embed(title=p.title[:250], url=p.link.url or None, color=COLOR, description="\n".join(
+            self.bot.service.describe_songs(p) if p.songs else self.bot.service.describe(p))[:3900])
         target = ", ".join(r.name + (" (new)" if r.path is None else "") for r in p.playlists) or "— library only —"
-        e.add_field(name="Playlists" if len(p.playlists) > 1 else "Playlist", value=target[:1000], inline=False)
+        if not p.songs:
+            e.add_field(name="Playlists" if len(p.playlists) > 1 else "Playlist", value=target[:1000], inline=False)
         if self.result:
             e.add_field(name="Result", value=self.result[:1000], inline=False)
             e.set_footer(text="Done · /undo reverses it" if self.result.startswith("✅") else "Nothing was changed.")
             return e
         e.add_field(name="What happens when you press Add", value=self.bot.service.playlist_effect(p)[:1000],
                     inline=False)
-        e.set_footer(text="Nothing has changed yet. You can pick several playlists below.")
+        e.set_footer(text="Nothing has changed yet. You can pick several playlists below." + (
+            " Use “Choosing for” to give one song its own playlists." if p.songs else ""))
         return e
 
     def _make_select(self, sel: discord.ui.Select, refs: list[PlaylistRef]):
         async def cb(interaction: discord.Interaction):
-            here = {r.key for r in refs}      # this menu's choice replaces only its own playlists
-            self.prop.playlists = [r for r in self.prop.playlists if r.key not in here] + \
-                [refs[int(v)] for v in sel.values]
-            self._sync()
+            before, now = self._chosen(), [refs[int(v)] for v in sel.values]
+            # only what was ticked or unticked in this menu changes
+            self._change(add=[r for r in now if r.key not in before],
+                         remove={r.key for r in refs if r.key in before} - {r.key for r in now})
             await interaction.response.edit_message(embed=self.embed(), view=self)
         return cb
 
     async def _clear(self, interaction: discord.Interaction):
-        self.prop.playlists = []
+        for h in self._holders():
+            h.playlists = []
         self._sync()
         await interaction.response.edit_message(embed=self.embed(), view=self)
 
@@ -142,7 +185,7 @@ class ProposalView(discord.ui.View):
     async def _new_playlist(self, interaction: discord.Interaction):
         view = self
         suggested = self.bot.service.suggested_playlist_name(self.prop)
-        if any(r.path is None for r in self.prop.playlists):
+        if any(r.path is None for h in self._holders() for r in h.playlists):
             suggested = ""      # the suggested name is taken by the first new playlist: this is another one
 
         class NameModal(discord.ui.Modal, title="New playlist"):
@@ -154,9 +197,7 @@ class ProposalView(discord.ui.View):
                 svc = view.bot.service
                 exact = [p for p in svc.playlists() if p.name.casefold() == n.casefold()]
                 ref = exact[0] if exact else svc.new_playlist_ref(n)
-                if n and ref.key not in {r.key for r in view.prop.playlists}:
-                    view.prop.playlists.append(ref)
-                view._sync()
+                view._change(add=[ref] if n else [])
                 note = f"“{exact[0].name}” already exists: the songs are added to it." if exact else None
                 await modal_interaction.response.edit_message(content=note, embed=view.embed(), view=view)
 
@@ -195,10 +236,11 @@ class ProposalView(discord.ui.View):
             msg = "✅ Done: " + ", ".join(bits) + "." + \
                 await self.bot.jellyfin_after_change(jellyfin.playlist_names_in(plan)) + \
                   "\nChanged your mind? `/undo`"
-            if p.playlists:
+            targets = [r for r, _ in p.targets()]
+            if targets:
                 counts = {r.name.casefold(): r.count for r in self.bot.service.playlists()}
                 lines = []
-                for r in p.playlists:
+                for r in targets:
                     n = counts.get(r.name.casefold())
                     now = f" (now {n} songs)" if n is not None else ""
                     lines.append(f"✅ Added to **{r.name}**{now}." if r.name.casefold() in written
@@ -379,6 +421,139 @@ class SearchView(discord.ui.View):
                 pass
 
 
+@dataclass
+class ListedSong:
+    """One line of a song list: what was typed, what was found, and which result is taken."""
+    query: str
+    playlists: list[PlaylistRef]
+    results: list = field(default_factory=list)
+    pick: int | None = None        # index in results; None: left out
+    error: str = ""
+
+    @property
+    def chosen(self):
+        return self.results[self.pick] if self.pick is not None else None
+
+
+class SongListView(discord.ui.View):
+    """What was found for each song of a list, before anything is downloaded: swap, search again, leave out."""
+
+    def __init__(self, bot: "MusicBot", songs: list[ListedSong], close: list[PlaylistRef]):
+        super().__init__(timeout=VIEW_TIMEOUT)
+        self.bot, self.songs, self.close = bot, songs, close
+        self.message: discord.Message | None = None
+        self.current: int | None = None
+        self._build()
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.bot.cfg.get("owner_id"):
+            await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
+            return False
+        return True
+
+    def _build(self):
+        self.clear_items()
+        self.song_sel = discord.ui.Select(placeholder="Wrong match? Pick the song to change…", row=0, options=[
+            discord.SelectOption(label=f"{i}. {s.chosen.title if s.chosen else s.query}"[:100], value=str(i - 1),
+                                 description=(s.chosen.artist if s.chosen else "not found" if not s.results
+                                              else "left out")[:100] or None,
+                                 default=self.current == i - 1)
+            for i, s in enumerate(self.songs, 1)])
+        self.song_sel.callback = self._pick_song
+        self.add_item(self.song_sel)
+        if self.current is not None:
+            s = self.songs[self.current]
+            opts = [discord.SelectOption(
+                label=(r.title + (f" — {r.artist}" if r.artist else ""))[:100], value=str(i), default=s.pick == i,
+                description=(r.source + (f" · {dl.fmt_secs(r.duration)}" if r.duration else ""))[:100],
+                emoji="🎵" if r.source == "YouTube Music" else "▶️") for i, r in enumerate(s.results)]
+            opts.append(discord.SelectOption(label="Leave this song out", value="none", emoji="❌",
+                                             default=s.pick is None))
+            self.result_sel = discord.ui.Select(placeholder="Take this result instead…", options=opts, row=1)
+            self.result_sel.callback = self._pick_result
+            self.add_item(self.result_sel)
+        n = sum(s.pick is not None for s in self.songs)
+        self.go = discord.ui.Button(label=f"Download {n} song{'s' if n != 1 else ''}", emoji="⬇️", row=2,
+                                    style=discord.ButtonStyle.success, disabled=not n)
+        self.go.callback = self._download
+        self.again = discord.ui.Button(label="Search again", emoji="🔍", row=2, disabled=self.current is None)
+        self.again.callback = self._search_again
+        cancel = discord.ui.Button(label="Cancel", emoji="✖️", row=2)
+        cancel.callback = self._cancel
+        for b in (self.go, self.again, cancel):
+            self.add_item(b)
+
+    def embed(self) -> discord.Embed:
+        lines = []
+        for i, s in enumerate(self.songs, 1):
+            r = s.chosen
+            if r:
+                to = ", ".join(p.name + (" (new)" if p.path is None else "") for p in s.playlists)
+                lines.append(f"✅ **{i}.** [{r.title[:60]}]({r.url})" + (f" – {r.artist[:40]}" if r.artist else "") +
+                             (f" ({dl.fmt_secs(r.duration)})" if r.duration else "") +
+                             ("" if r.source != "YouTube" else " ▶️") + (f" → **{to[:80]}**" if to else ""))
+            else:
+                lines.append(f"❌ **{i}.** {s.query[:80]}: {s.error[:120] or 'left out'}")
+        text = ""
+        for line in lines:      # whole lines only: a cut-off link would show as raw text
+            if len(text) + len(line) > 3900:
+                text += "…"
+                break
+            text += line + "\n"
+        e = discord.Embed(title=f"🔍 {len(self.songs)} songs", description=text, color=COLOR)
+        e.set_footer(text="Nothing is downloaded yet. Playlists can still be chosen after the download.")
+        return e
+
+    async def _refresh(self, interaction: discord.Interaction):
+        self._build()
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    async def _pick_song(self, interaction: discord.Interaction):
+        self.current = int(self.song_sel.values[0])
+        await self._refresh(interaction)
+
+    async def _pick_result(self, interaction: discord.Interaction):
+        v = self.result_sel.values[0]
+        self.songs[self.current].pick = None if v == "none" else int(v)
+        await self._refresh(interaction)
+
+    async def _search_again(self, interaction: discord.Interaction):
+        view, song = self, self.songs[self.current]
+
+        class QueryModal(discord.ui.Modal, title="Search again"):
+            query = discord.ui.TextInput(label="Song name and artist, or a link", default=song.query[:200],
+                                         max_length=200)
+
+            async def on_submit(self, modal_interaction: discord.Interaction):
+                await modal_interaction.response.defer()
+                song.query = str(self.query.value).strip() or song.query
+                await view.bot.find_listed(song)
+                view._build()
+                await modal_interaction.edit_original_response(embed=view.embed(), view=view)
+
+        await interaction.response.send_modal(QueryModal())
+
+    async def _download(self, interaction: discord.Interaction):
+        self.stop()
+        await interaction.response.edit_message(embed=self.embed(), view=None)
+        status = await interaction.channel.send("⏳ Getting ready to download…")
+        picks = [SongPick(dl.Entry(s.chosen.id, s.chosen.title, s.chosen.artist, s.chosen.duration, s.chosen.url),
+                          list(s.playlists)) for s in self.songs if s.chosen]
+        await self.bot.run_songs(picks, self.close, status)
+
+    async def _cancel(self, interaction: discord.Interaction):
+        self.stop()
+        await interaction.response.edit_message(content="✖️ Cancelled. Nothing was downloaded.", embed=self.embed(),
+                                                view=None)
+
+    async def on_timeout(self):
+        if self.message:
+            try:
+                await self.message.edit(view=None)
+            except discord.HTTPException:
+                pass
+
+
 class UndoView(discord.ui.View):
     def __init__(self, bot: "MusicBot", batch: dict):
         super().__init__(timeout=600)
@@ -523,18 +698,73 @@ class MusicBot(discord.Client):
         text = message.content or ""
         if self.user:
             text = text.replace(f"<@{self.user.id}>", "").replace(f"<@!{self.user.id}>", "")
+        songs = parse_song_list(text)
+        if len(songs) > 1:
+            return await self.run_song_list(songs, message.channel)
+        if not songs:
+            return
+        text, playlists = songs[0]
         link = dl.parse_link(text)
         if not link:
             if "http" in text:
                 if self.message_content or (self.user and self.user.mentioned_in(message)):
                     await message.reply("I only take YouTube and YouTube Music links.", mention_author=False)
                 return
-            query = " ".join(text.split())
-            if len(query) >= 2 and not query.startswith(("/", "!")):   # a song name: search for it
-                await self.run_search(query, "", message.channel)
+            if len(text) >= 2 and not text.startswith(("/", "!")):   # a song name: search for it
+                await self.run_search(text, playlists, message.channel)
             return
         status = await message.reply("⏳ Looking the link up…", mention_author=False)
-        await self.run_add(text, link.rest, status)
+        await self.run_add(text, playlists or link.rest, status)
+
+    async def find_listed(self, song: ListedSong):
+        """Search for one line of a song list and take the best match."""
+        song.results, song.pick, song.error = [], None, ""
+        try:
+            song.results = await asyncio.to_thread(self.service.find_song, song.query)
+            song.pick = 0
+        except dl.DownloadError as e:
+            song.error = str(e).splitlines()[0]
+        except Exception as e:
+            log.exception("search failed")
+            song.error = f"search failed ({type(e).__name__})"
+
+    async def run_song_list(self, songs: list[tuple[str, str]], channel):
+        """Several songs in one message: search for all of them, then let the owner check the matches."""
+        notes = []
+        if len(songs) > MAX_SONGS:
+            notes.append(f"⚠️ I took the first {MAX_SONGS} of {len(songs)} songs. For more, send a YouTube Music "
+                         "playlist link, or a second message.")
+            songs = songs[:MAX_SONGS]
+        status = await channel.send(f"🔍 Searching for {len(songs)} songs…")
+        listed, close = [], []
+        for query, names in songs:
+            link = dl.parse_link(query)
+            refs, near, said = await asyncio.to_thread(self.service.resolve_playlists,
+                                                       names or (link.rest if link else ""))
+            listed.append(ListedSong(query[:200], refs))
+            close += [p for p in near if p.key not in {c.key for c in close}]
+            notes += [n for n in said if n not in notes]
+        few = asyncio.Semaphore(3)      # a few at a time: YouTube blocks bursts
+        done = 0
+
+        async def one(song):
+            nonlocal done
+            async with few:
+                await self.find_listed(song)
+            done += 1
+            if done % 3 == 0 and done < len(listed):
+                try:
+                    await status.edit(content=f"🔍 Searching for {len(listed)} songs… {done} done")
+                except discord.HTTPException:
+                    pass
+        await asyncio.gather(*(one(s) for s in listed))
+        view = SongListView(self, listed, close)
+        notes.append("Check the matches, then press **Download**.")
+        await status.edit(content="\n".join(notes)[:1900], embed=view.embed(), view=view)
+        view.message = status
+
+    async def run_songs(self, picks: list[SongPick], close: list[PlaylistRef], status: discord.Message):
+        await self._download_and_ask(lambda progress: self.service.prepare_songs(picks, progress), close, "", status)
 
     async def run_search(self, query: str, playlist: str, channel):
         status = await channel.send(f"🔍 Searching for **{query[:200]}**…")
@@ -554,6 +784,13 @@ class MusicBot(discord.Client):
 
     async def run_add(self, text: str, playlist_name: str, status: discord.Message | discord.WebhookMessage):
         svc = self.service
+        refs, close, notes = svc.resolve_playlists(playlist_name)
+        await self._download_and_ask(lambda progress: svc.prepare(text, refs, progress), close,
+                                     "\n".join(notes)[:1000], status)
+
+    async def _download_and_ask(self, prepare, close: list[PlaylistRef], note: str, status):
+        """Download (showing progress), then show the card where the owner chooses playlists and confirms."""
+        svc = self.service
         loop = asyncio.get_running_loop()
         last = {"t": 0.0, "msg": ""}
 
@@ -564,13 +801,11 @@ class MusicBot(discord.Client):
             last.update(t=now, msg=msg)
             asyncio.run_coroutine_threadsafe(status.edit(content=f"⏳ {msg}"), loop)
 
-        refs, close, notes = svc.resolve_playlists(playlist_name)
-        note = "\n".join(notes)[:1000]
         if self.job_lock.locked():
             await status.edit(content="⏳ Waiting for the previous request to finish…")
         try:
             async with self.job_lock:
-                prop = await asyncio.to_thread(svc.prepare, text, refs, progress)
+                prop = await asyncio.to_thread(prepare, progress)
         except dl.DownloadError as e:
             await status.edit(content=f"⚠️ {str(e)[:1800]}")
             return
@@ -579,7 +814,11 @@ class MusicBot(discord.Client):
             await status.edit(content=f"⚠️ Something went wrong: {type(e).__name__}: {str(e)[:1500]}")
             return
         view = ProposalView(self, prop, close)
-        if not prop.playlists:
+        if prop.songs:
+            if not all(s.playlists for s in prop.songs):
+                note = "Where should they go? Tick playlists for **all songs**, or pick one song in the first menu " \
+                       "to give it its own. Then press **Add**."
+        elif not prop.playlists:
             sug = svc.suggested_playlist_name(prop)
             ask = "Where should the songs go? Choose one or more playlists below, or press **➕ New playlist**" + \
                   (f" (it suggests “{sug}”)" if sug else "") + ", then press **Add**."
@@ -623,7 +862,8 @@ def register_commands(bot: MusicBot):
             return await interaction.response.send_message("Only the owner can move the bot.", ephemeral=True)
         bot.cfg.update(botconfig.update(channel_id=interaction.channel_id, owner_id=interaction.user.id))
         await interaction.response.send_message(
-            "🎵 This is now the music channel. Type a song name to search for it, or paste a YouTube or YouTube "
+            "🎵 This is now the music channel. Type a song name to search for it (several songs: one per "
+            "line, `song > playlist` to say where each goes), or paste a YouTube or YouTube "
             "Music link (a song or a whole playlist, optionally followed by a playlist name). Or use `/search` "
             "and `/add`. Also: `/newplaylist`, "
             "`/remove`, `/playlists`, `/show`, `/scan`, `/undo`, `/update`.")

@@ -16,6 +16,7 @@ from __future__ import annotations
 import datetime as _dt
 import hashlib
 import os
+import re
 import shutil
 import threading
 import time
@@ -48,6 +49,33 @@ class PlaylistRef:
 
 
 @dataclass
+class SongPick:
+    """One song of a list sent in one message, with its own playlists."""
+    entry: dl.Entry
+    playlists: list[PlaylistRef] = field(default_factory=list)
+
+
+def parse_song_list(text: str) -> list[tuple[str, str]]:
+    """[(song name or link, playlist names)] from a message with one song per line.
+
+    "song > Playlist A, Playlist B" gives that song its own playlists. Several links on one line are
+    several songs. List markers ("1. ", "- ") are ignored."""
+    text = re.sub(r"<(https?://[^>\s]+)>", r"\1", text or "")     # <link> = Discord's "no preview" form
+    out = []
+    for line in text.splitlines():
+        line = re.sub(r"^\s*(?:[-*•]|\d{1,3}[.)])\s+", "", line).strip()
+        parts = re.split(r"\s+(?=https?://)", line)
+        if sum(p.startswith("http") for p in parts) < 2:
+            parts = [line]
+        for part in parts:
+            song, _, playlists = part.partition(">")
+            song = " ".join(song.split())
+            if song:
+                out.append((song, playlists.strip()))
+    return out
+
+
+@dataclass
 class Proposal:
     id: str
     link: dl.Link
@@ -61,6 +89,7 @@ class Proposal:
     order: list[str] = field(default_factory=list)              # video ids in the YouTube playlist's order
     have_ids: dict[str, str] = field(default_factory=dict)      # video id -> library path (not downloaded)
     item_ids: dict[str, str] = field(default_factory=dict)      # norm(downloaded file) -> video id
+    songs: list[SongPick] = field(default_factory=list)         # a song list: each song has its own playlists
     created: float = field(default_factory=time.time)
     done: bool = False
 
@@ -73,15 +102,33 @@ class Proposal:
     def playlist(self, ref: PlaylistRef | None) -> None:
         self.playlists = [ref] if ref else []
 
-    def final_paths(self) -> list[str]:
-        """Where each song ends up, in the order of the YouTube playlist (songs you already had included)."""
-        by_vid: dict[str, str] = {}
-        for vid, p in self.have_ids.items():
-            by_vid[vid] = p
+    def paths_by_video(self) -> dict[str, str]:
+        """video id -> where that song ends up (missing: it couldn't be downloaded)."""
+        by_vid = dict(self.have_ids)
         for it in self.items:
             vid = self.item_ids.get(norm_path(it.src))
             if vid and it.final_path:
                 by_vid.setdefault(vid, it.final_path)
+        return by_vid
+
+    def targets(self) -> list[tuple[PlaylistRef, list[str]]]:
+        """[(playlist, songs that go into it)]."""
+        if not self.songs:
+            return [(r, self.final_paths()) for r in self.playlists]
+        paths = self.paths_by_video()
+        out: dict[str, tuple[PlaylistRef, list[str]]] = {}
+        for s in self.songs:
+            p = paths.get(s.entry.id)
+            if p:
+                for r in s.playlists:
+                    songs = out.setdefault(r.key, (r, []))[1]
+                    if norm_path(p) not in {norm_path(x) for x in songs}:
+                        songs.append(p)
+        return list(out.values())
+
+    def final_paths(self) -> list[str]:
+        """Where each song ends up, in the order of the YouTube playlist (songs you already had included)."""
+        by_vid = self.paths_by_video()
         ordered = [by_vid[v] for v in self.order if v in by_vid]
         rest = [it.final_path for it in self.items] + [p for _, p in self.have]   # anything not matched above
         out, seen = [], set()
@@ -233,6 +280,39 @@ class MusicService:
         pr = dl.probe(link, tools)
         if not pr.entries:
             raise dl.DownloadError("That playlist is empty (or all its videos are unavailable).")
+        chosen = list(playlist) if isinstance(playlist, list) else [playlist] if playlist else []
+        return self._prepare(link, pr, tools, say, progress, playlists=chosen)
+
+    def find_song(self, query: str) -> list[dl.SearchResult]:
+        """Search results for a song name, or the one song a link points to."""
+        tools = self.tools()
+        if not tools.ok:
+            raise dl.DownloadError("This PC is missing: " + "; ".join(tools.missing()))
+        link = dl.parse_link(query)
+        if not link:
+            if "http" in query:
+                raise dl.DownloadError("not a YouTube or YouTube Music link")
+            return dl.search(query, tools)
+        if link.kind != "video":
+            raise dl.DownloadError("that's a whole playlist: send its link in a message of its own")
+        e = dl.probe(link, tools).entries[0]
+        return [dl.SearchResult(e.id, e.title, e.artist, e.duration, link.url, source="Link")]
+
+    def prepare_songs(self, songs: list[SongPick], progress: Progress | None = None) -> Proposal:
+        """Download a list of songs that each have their own playlists."""
+        merged: dict[str, SongPick] = {}
+        for s in songs:      # the same video twice: one download, both lines' playlists
+            m = merged.setdefault(s.entry.id, SongPick(s.entry))
+            m.playlists += [r for r in s.playlists if r.key not in {x.key for x in m.playlists}]
+        picks = list(merged.values())
+        tools = self.tools()
+        if not tools.ok:
+            raise dl.DownloadError("This PC is missing: " + "; ".join(tools.missing()))
+        pr = dl.Probe(f"{len(picks)} songs", "songs", [s.entry for s in picks])
+        return self._prepare(dl.Link("", "songs"), pr, tools, progress or (lambda m: None), progress, songs=picks)
+
+    def _prepare(self, link: dl.Link, pr: dl.Probe, tools: dl.Tools, say: Progress, progress: Progress | None,
+                 playlists: list[PlaylistRef] | None = None, songs: list[SongPick] | None = None) -> Proposal:
         say("Checking your library…")
         lib = self.rescan(progress)
         by_vid = {}
@@ -242,8 +322,8 @@ class MusicService:
         pid = _dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
         staging = os.path.join(self.staging_root(), pid)
         ensure_app_dir(self.root)
-        chosen = list(playlist) if isinstance(playlist, list) else [playlist] if playlist else []
-        prop = Proposal(pid, link, pr.title, staging, chosen, skipped_over_limit=pr.truncated)
+        prop = Proposal(pid, link, pr.title, staging, playlists or [], skipped_over_limit=pr.truncated,
+                        songs=songs or [])
         prop.order = [e.id for e in pr.entries]
         todo = []
         for e in pr.entries:
@@ -295,6 +375,22 @@ class MusicService:
             lines.append(f"⚠️ Only the first {dl.MAX_PLAYLIST_ITEMS} videos of that playlist were taken.")
         return lines
 
+    def describe_songs(self, prop: Proposal) -> list[str]:
+        """A song list: one line per song with the playlists it goes to."""
+        paths = prop.paths_by_video()
+        owned = set(prop.have_ids) | {prop.item_ids.get(norm_path(it.src)) for it in prop.items
+                                      if it.action == USE_EXISTING}
+        lines = []
+        for i, s in enumerate(prop.songs, 1):
+            name = f"**{i}.** {s.entry.title[:60]}" + (f" – {s.entry.artist[:40]}" if s.entry.artist else "")
+            if s.entry.id not in paths:
+                lines.append(f"⚠️ {name}: couldn't be downloaded")
+                continue
+            to = ", ".join(r.name + (" (new)" if r.path is None else "") for r in s.playlists)
+            to = f"**{to[:90]}{'…' if len(to) > 90 else ''}**" if to else "*library only*"
+            lines.append(f"{'✅' if s.entry.id in owned else '➕'} {name} → {to}")
+        return lines
+
     def suggested_playlist_name(self, prop: Proposal) -> str:
         """For a YouTube playlist or album: its title, as the name of a new playlist."""
         if prop.link.kind != "playlist":
@@ -327,26 +423,27 @@ class MusicService:
             return jid, ref or PlaylistRef(pl.name, None, 0)
 
     def playlist_effect(self, prop: Proposal, limit: int = 12) -> str:
-        if not prop.playlists:
+        targets = prop.targets()
+        if not targets:
             return "No playlist chosen: the songs only go into the library."
         lines = []
-        for pl in prop.playlists[:limit]:
-            new = len(self._new_entries(prop, pl))
+        for pl, paths in targets[:limit]:
+            new = len(self._new_entries(paths, pl))
             if pl.path is None:
                 lines.append(f"A **new playlist “{pl.name}”** is created with {new} song(s).")
             elif not new:
                 lines.append(f"Everything is already in **{pl.name}**; that playlist doesn't change.")
             else:
                 lines.append(f"**{new}** song(s) are added to the end of **{pl.name}** ({pl.count} songs now).")
-        if len(prop.playlists) > limit:
-            lines.append(f"…and {len(prop.playlists) - limit} more playlist(s).")
+        if len(targets) > limit:
+            lines.append(f"…and {len(targets) - limit} more playlist(s).")
         return "\n".join(lines)
 
-    def _new_entries(self, prop: Proposal, pl: PlaylistRef) -> list[str]:
+    def _new_entries(self, paths: list[str], pl: PlaylistRef) -> list[str]:
         have = set()
         if pl.path and os.path.exists(long_path(pl.path)):
             have = {norm_path(e.path) for e in read_playlist(pl.path).entries}
-        return [p for p in prop.final_paths() if norm_path(p) not in have]
+        return [p for p in paths if norm_path(p) not in have]
 
     # ------------------------------------------------------------- apply / cancel
     def build_plan(self, prop: Proposal) -> Plan:
@@ -359,39 +456,50 @@ class MusicService:
                 return None
             return t.duration, (f"{t.display_artist} - {t.title}" if t.display_artist else t.title)
 
-        if prop.playlists:
-            edited: list[EditablePlaylist] = []
+        def into_library(plan: Plan, it: ImportItem):
+            if it.action == ADD and not it.in_library:
+                plan.move(it.src, it.dst, "import", note="new song added to the library")
+            elif it.action == USE_EXISTING:
+                plan.quarantine(it.src, note=f"already in the library as {os.path.relpath(it.existing, self.root)}")
+
+        targets = prop.targets()
+        if targets:
+            edited: dict[str, EditablePlaylist] = {}
             chosen: list[PlaylistRef] = []
-            for ref in prop.playlists:
+            for ref, paths in targets:
                 if ref.path is None:   # created meanwhile? then add to it (same name only, not a similar one)
                     ref = next((p for p in self.playlists() if p.name.casefold() == ref.name.casefold()), ref)
-                if ref.key in {c.key for c in chosen}:
-                    continue
-                chosen.append(ref)
-                if ref.path is None:
+                if ref.key in edited:
+                    pl = edited[ref.key]
+                elif ref.path is None:
                     pl = EditablePlaylist(name=ref.name, path=None, original_name=ref.name)
                 elif os.path.exists(long_path(ref.path)):
                     pl = load_editable(ref.path)
                 else:
                     raise dl.DownloadError(f"The playlist “{ref.name}” no longer exists.")
                 have = {norm_path(p) for p in pl.entries}
-                for p in prop.final_paths():
+                for p in paths:
                     if norm_path(p) not in have:
                         pl.entries.append(p); have.add(norm_path(p))
-                edited.append(pl)
-            prop.playlists = chosen
-            plan = plan_playlist_changes(self.root, edited, self.playlists_dir, info, imports=prop.items)
+                if ref.key not in edited:
+                    edited[ref.key] = pl
+                    chosen.append(ref)
+            if not prop.songs:
+                prop.playlists = chosen
+            plan = plan_playlist_changes(self.root, list(edited.values()), self.playlists_dir, info,
+                                         imports=prop.items)
             if plan.warnings:   # one of the playlists would be left out: don't do half of it
                 raise dl.DownloadError(" ".join(plan.warnings))
-            names = ", ".join(pl.name for pl in edited)
+            listed = {norm_path(p) for pl in edited.values() for p in pl.entries}
+            for it in prop.items:       # songs of a list that go into no playlist: library only
+                if it.final_path and norm_path(it.final_path) not in listed:
+                    into_library(plan, it)
+            names = ", ".join(pl.name for pl in edited.values())
             plan.title = f"Discord: add {prop.title[:60]} to {names[:120]}"
         else:   # library only
             plan = Plan(title=f"Discord: add {prop.title[:60]} to the library", root=self.root)
             for it in prop.items:
-                if it.action == ADD and not it.in_library:
-                    plan.move(it.src, it.dst, "import", note="new song added to the library")
-                elif it.action == USE_EXISTING:
-                    plan.quarantine(it.src, note=f"already in the library as {os.path.relpath(it.existing, self.root)}")
+                into_library(plan, it)
         plan.source = self.who
         return plan
 

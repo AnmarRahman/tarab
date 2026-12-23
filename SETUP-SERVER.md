@@ -69,6 +69,18 @@ In `#music`:
   `/search query:… playlist:…`. The bot lists the best YouTube Music match first (🎵, clean tags), then
   more YouTube results (▶). Pick one from the menu and it continues like a pasted link.
 
+- **Several songs in one message** (up to 20): one per line, names or links. To send a song to its own
+  playlists, add them after a `>`:
+
+  ```
+  tems higher > Chill, Gym Mix
+  bailando bachata > Español
+  amr diab tamally maak
+  ```
+
+  The bot shows what it found for each song, so you can swap a wrong match or leave a song out, and
+  downloads nothing until you press **Download**. The card then covers all songs: tick playlists for
+  *all songs*, or pick one song in the first menu to choose just for that one. One **Add**, one `/undo`.
 - **Paste a link**, optionally with a playlist name after it:
   `https://music.youtube.com/watch?v=… gym mix`
   The bot downloads the song, checks it against your library, and replies with what will happen.

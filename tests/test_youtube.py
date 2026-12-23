@@ -469,6 +469,185 @@ class SeveralPlaylistsTests(unittest.TestCase):
         self.assertEqual(svc.resolve_playlists(""), ([], [], []))
 
 
+class FakeMessage:
+    def __init__(self, **k):
+        self.last = k
+
+    async def edit(self, **k):
+        self.last = {**self.last, **k}
+
+
+class FakeChannel:
+    def __init__(self):
+        self.sent = []
+
+    async def send(self, content=None, **k):
+        self.sent.append(FakeMessage(content=content, **k))
+        return self.sent[-1]
+
+
+class FakeInteraction:
+    """Stands in for a Discord interaction: collects edits and modals."""
+    def __init__(self, channel=None):
+        self.channel, self.response, self.edits, self.modal = channel, self, [], None
+
+    async def defer(self):
+        pass
+
+    async def edit_message(self, **k):
+        self.edits.append(k)
+
+    async def edit_original_response(self, **k):
+        self.edits.append(k)
+
+    async def send_modal(self, modal):
+        self.modal = modal
+
+
+class SongListTests(unittest.TestCase):
+    """Several songs in one message, each with its own playlists."""
+    setUp = ServiceTests.setUp
+    tearDown = ServiceTests.tearDown
+    _probe = ServiceTests._probe
+    _download = ServiceTests._download
+    _svc = ServiceTests._svc
+    _names = SeveralPlaylistsTests._names
+
+    def test_parse(self):
+        from musiclib.service import parse_song_list as parse
+        self.assertEqual(parse("tems higher > Chill, Gym Mix\n\n  bailando   bachata>Español\namr diab"),
+                         [("tems higher", "Chill, Gym Mix"), ("bailando bachata", "Español"), ("amr diab", "")])
+        self.assertEqual(parse("1. one\n2) two\n- three\n99 problems\n7 rings"),
+                         [("one", ""), ("two", ""), ("three", ""), ("99 problems", ""), ("7 rings", "")])
+        self.assertEqual(parse("https://youtu.be/a https://youtu.be/b > X"),
+                         [("https://youtu.be/a", ""), ("https://youtu.be/b", "X")])
+        self.assertEqual(parse("<https://youtu.be/a> > X"), [("https://youtu.be/a", "X")])
+        self.assertEqual(parse("https://youtu.be/a Gym Mix"), [("https://youtu.be/a Gym Mix", "")])
+        self.assertEqual(parse("\n > Chill\n"), [])
+
+    def test_message_to_undo(self):
+        from musiclib import bot as botmod
+        self.fake_videos = {v * 11: {"title": f"Song {v}", "artist": f"Band {v}"} for v in "ABCDX"}
+
+        def search(query, tools, limit=5, timeout=90):
+            v = query[-1].upper()
+            if v == "Q":
+                raise dl.DownloadError("Nothing found")
+            ids = ["X" * 11, "B" * 11] if v == "B" else [v * 11]       # song b: the first match is wrong
+            return [dl.SearchResult(i, self.fake_videos[i]["title"], self.fake_videos[i]["artist"], 6,
+                                    f"https://music.youtube.com/watch?v={i}", source="YouTube Music") for i in ids]
+        before = snapshot(self.root)
+        root = self.root
+
+        async def go():
+            b = botmod.MusicBot({"library_root": root, "owner_id": 1, "channel_id": 2}, True)
+            b.service = self._svc()
+
+            async def after(playlists=None):
+                return ""
+            b.jellyfin_after_change = after
+            ch = FakeChannel()
+            msg = mock.Mock(content="song a > Chill, Fresh List\nsong b\nsong q\nsong c\nsong d", channel=ch)
+            msg.author.bot, msg.author.id, ch.id = False, 1, 2
+            with mock.patch.object(dl, "search", search):
+                await b.on_message(msg)
+                listing = ch.sent[0].last["view"]
+                self.assertEqual([s.pick for s in listing.songs], [0, 0, None, 0, 0])
+                self.assertIn("❌ **3.** song q: Nothing found", listing.embed().description)
+                self.assertIn("→ **Chill, Fresh List (new)**", listing.embed().description)
+                listing.song_sel._values = ["1"]
+                await listing._pick_song(FakeInteraction())
+                listing.result_sel._values = ["1"]                     # song b: take the second result
+                await listing._pick_result(FakeInteraction())
+                listing.song_sel._values = ["2"]                       # song q: search again, now for d
+                await listing._pick_song(FakeInteraction())
+                it = FakeInteraction()
+                await listing._search_again(it)
+                it.modal.query._value = "song d"
+                await it.modal.on_submit(FakeInteraction())
+                self.assertEqual(listing.go.label, "Download 5 songs")
+                await listing._download(FakeInteraction(ch))
+            card = ch.sent[-1].last["view"]
+            prop = card.prop
+            self.assertEqual([s.entry.title for s in prop.songs], ["Song A", "Song B", "Song D", "Song C"])
+            menu, refs = card.menus[0]
+            idx = {r.name: str(i) for i, r in enumerate(refs)}
+
+            async def scope(v):
+                card.scope_sel._values = [v]
+                await card._pick_scope(FakeInteraction())
+
+            async def tick(*names):
+                menu._values = [idx[n] for n in names]
+                await menu.callback(FakeInteraction())
+            ticked = lambda: [o.label for o in menu.options if o.default]  # noqa: E731
+            self.assertEqual(ticked(), [])
+            await tick("Gym Mix")                                      # all songs
+            self.assertEqual(ticked(), ["Gym Mix"])
+            await scope("0")
+            self.assertEqual(ticked(), ["Chill", "Gym Mix"])           # song a kept what was typed for it
+            await tick("Chill")                                        # …and leaves Gym Mix
+            await scope("1")
+            await card._clear(FakeInteraction())                       # song b: library only
+            await scope("all")
+            text = card.embed().description
+            self.assertIn("Song A – Band A → **Chill, Fresh List (new)**", text)
+            self.assertIn("Song B – Band B → *library only*", text)
+            self.assertIn("Song C – Band C → **Gym Mix**", text)
+            it = FakeInteraction()
+            await card._add(it)
+            await b.close()
+            return b.service, it.edits[-1]
+        svc, last = asyncio.run(go())
+        self.assertIn("4 new song(s)", last["content"])
+        self.assertEqual(self._names("Fresh List"), ["Song A.m4a"])
+        self.assertEqual(self._names("Chill")[-1], "Song A.m4a")
+        self.assertEqual(self._names("Gym Mix")[-2:], ["Song D.m4a", "Song C.m4a"])
+        self.assertNotIn("Song A.m4a", self._names("Gym Mix"))
+        files = [f for _, _, fs in os.walk(os.path.join(root, "Library")) for f in fs]
+        self.assertIn("Song B.m4a", files)                             # library only, but it is there
+        self.assertNotIn("Song X.m4a", files)
+        self.assertEqual(svc.undo(svc.last_batch()["id"]), [])
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_fits_discords_limits(self):
+        from musiclib import bot as botmod
+        from musiclib.service import PlaylistRef, Proposal, SongPick
+        pls = [PlaylistRef("p" * 95 + str(i), f"C:\\{i}.m3u8", 3) for i in range(60)]
+        long = "[Title] " + "x" * 190
+
+        async def go():
+            b = botmod.MusicBot({"library_root": self.root, "owner_id": 1, "channel_id": 2}, True)
+            b.service.playlists = lambda fresh=False: pls
+            res = [dl.SearchResult(c * 11, long, long, 100, "https://music.youtube.com/watch?v=" + c * 11)
+                   for c in "ABCDE"]
+            listing = botmod.SongListView(b, [botmod.ListedSong(long, pls[:9], res, 0) for _ in range(20)], [])
+            listing.current = 3
+            listing._build()
+            songs = [SongPick(dl.Entry(chr(65 + i) * 11, long, long), pls[:30]) for i in range(20)]
+            prop = Proposal("x", dl.Link("", "songs"), "20 songs", "", songs=songs,
+                            have_ids={s.entry.id: f"C:\\{i}.m4a" for i, s in enumerate(songs)})
+            card = botmod.ProposalView(b, prop)
+            await b.close()
+            self.assertEqual(sum(len(r) for _, r in card.menus), 60)
+            for v in (listing, card):
+                rows = v.to_components()
+                self.assertLessEqual(len(rows), 5)
+                for c in [c for row in rows for c in row["components"]]:
+                    self.assertLessEqual(len(c.get("placeholder") or ""), 150)
+                    self.assertLessEqual(len(c.get("options", [])), 25)
+                    self.assertLessEqual(len(c.get("label") or ""), 80)
+                    for o in c.get("options", []):
+                        self.assertTrue(1 <= len(o["label"]) <= 100 and len(o.get("description") or "") <= 100)
+                    if c["type"] == 3:
+                        self.assertLessEqual(sum(bool(o.get("default")) for o in c["options"]), c["max_values"])
+                e = v.embed()
+                self.assertLessEqual(len(e.description), 4096)
+                self.assertLessEqual(len(e), 6000)
+                self.assertTrue(all(len(f.value) <= 1024 for f in e.fields))
+        asyncio.run(go())
+
+
 class PlaylistOrderTests(unittest.TestCase):
     """A YouTube playlist becomes a Tarab playlist in the same order, songs you already had included."""
     setUp = ServiceTests.setUp
