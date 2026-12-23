@@ -10,6 +10,7 @@ import asyncio
 import logging
 import logging.handlers
 import os
+import re
 import sys
 import time
 import traceback
@@ -21,13 +22,20 @@ from discord import app_commands
 from . import botconfig
 from . import downloader as dl
 from . import jellyfin
+from .covers import prepare_cover
 from .ops import LibraryBusy
 from .service import MusicService, PlaylistRef, Proposal, Removal, SongPick, parse_song_list
 
 log = logging.getLogger("musicbot")
 VIEW_TIMEOUT = 24 * 3600
 MAX_SONGS = 20           # songs in one message (a Discord menu holds 25 options)
+MAX_COVER_MB = 25
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".heif")
 COLOR = 0x1DB954
+
+
+def is_picture(a: discord.Attachment) -> bool:
+    return (a.content_type or "").startswith("image/") or a.filename.lower().endswith(IMAGE_EXTS)
 
 
 def _setup_logging():
@@ -554,6 +562,54 @@ class SongListView(discord.ui.View):
                 pass
 
 
+class CoverView(discord.ui.View):
+    """A picture came without a clear playlist name: ask which playlist it is for."""
+
+    def __init__(self, bot: "MusicBot", cover: tuple[bytes, str], first: list[PlaylistRef]):
+        super().__init__(timeout=3600)
+        self.bot, self.cover = bot, cover
+        self.message: discord.Message | None = None
+        keys = {p.key for p in first}
+        pls = first + [p for p in bot.service.playlists() if p.key not in keys]
+        self.more = len(pls) > 100
+        chunks = [pls[i:i + 25] for i in range(0, min(len(pls), 100), 25)]
+        for n, refs in enumerate(chunks):
+            sel = discord.ui.Select(row=n, placeholder="Which playlist?" if len(chunks) == 1 else
+                                    f"{refs[0].name[:30]} … {refs[-1].name[:30]}", options=[
+                discord.SelectOption(label=p.name[:100] or "?", value=str(i), description=f"{p.count} songs")
+                for i, p in enumerate(refs)])
+            sel.callback = self._make_pick(sel, refs)
+            self.add_item(sel)
+        cancel = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary, emoji="✖️", row=4)
+        cancel.callback = self._cancel
+        self.add_item(cancel)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.bot.cfg.get("owner_id"):
+            await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
+            return False
+        return True
+
+    def _make_pick(self, sel: discord.ui.Select, refs: list[PlaylistRef]):
+        async def cb(interaction: discord.Interaction):
+            self.stop()
+            ref = refs[int(sel.values[0])]
+            await interaction.response.edit_message(content=f"⏳ Changing the cover of **{ref.name}**…", view=None)
+            await interaction.edit_original_response(content=await self.bot.change_cover(ref, self.cover))
+        return cb
+
+    async def _cancel(self, interaction: discord.Interaction):
+        self.stop()
+        await interaction.response.edit_message(content="Cancelled. No cover was changed.", view=None)
+
+    async def on_timeout(self):
+        if self.message:
+            try:
+                await self.message.edit(content="No playlist picked, so no cover was changed.", view=None)
+            except discord.HTTPException:
+                pass
+
+
 class UndoView(discord.ui.View):
     def __init__(self, bot: "MusicBot", batch: dict):
         super().__init__(timeout=600)
@@ -699,6 +755,9 @@ class MusicBot(discord.Client):
         if self.user:
             text = text.replace(f"<@{self.user.id}>", "").replace(f"<@!{self.user.id}>", "")
         songs = parse_song_list(text)
+        pictures = [a for a in message.attachments if is_picture(a)]
+        if pictures and not any(dl.parse_link(s) for s, _ in songs):     # a picture: a playlist's new cover
+            return await self.run_cover(pictures[0], text, message.channel)
         if len(songs) > 1:
             return await self.run_song_list(songs, message.channel)
         if not songs:
@@ -715,6 +774,61 @@ class MusicBot(discord.Client):
             return
         status = await message.reply("⏳ Looking the link up…", mention_author=False)
         await self.run_add(text, playlists or link.rest, status)
+
+    # -------------------------------------------------------------- playlist covers
+    async def read_cover(self, picture: discord.Attachment) -> tuple[bytes, str]:
+        """Download a sent picture, ready to be used as a cover. ValueError (for the user) if it can't be."""
+        if picture.size > MAX_COVER_MB * 1024 * 1024:
+            raise ValueError(f"That picture is too big (the limit is {MAX_COVER_MB} MB).")
+        try:
+            data = await picture.read()
+        except discord.HTTPException as e:
+            raise ValueError("I couldn't download that picture from Discord. Send it again.") from e
+        try:
+            return await asyncio.to_thread(prepare_cover, data)
+        except ValueError:
+            raise ValueError("I can't read that picture. Send it as a JPG, PNG or WebP (a screenshot of it "
+                             "works too).") from None
+
+    async def change_cover(self, ref: PlaylistRef, cover: tuple[bytes, str] | None) -> str:
+        """Set (or with None remove) a playlist's cover; returns the text to show."""
+        try:
+            async with self.job_lock:
+                await asyncio.to_thread(self.service.set_cover, ref, cover)
+        except (dl.DownloadError, LibraryBusy) as e:
+            return f"⚠️ {e}"
+        except Exception as e:
+            log.exception("changing a cover failed")
+            return f"⚠️ The cover wasn't changed: {str(e)[:500]}"
+        done = f"🖼️ **{ref.name}** has a new cover." if cover else f"🖼️ Removed the cover of **{ref.name}**."
+        return f"{done} `/undo` puts it back how it was.{await self.jellyfin_after_change([ref.name])}"
+
+    async def run_cover(self, picture: discord.Attachment, text: str, channel):
+        """A picture sent in the channel, with (hopefully) a playlist's name as its text."""
+        status = await channel.send("⏳ Getting the picture…")
+        try:
+            cover = await self.read_cover(picture)
+        except ValueError as e:
+            return await status.edit(content=f"⚠️ {e}")
+        await self.ask_cover(cover, text, status)
+
+    async def ask_cover(self, cover: tuple[bytes, str], text: str, status):
+        """Set the cover when the text names a playlist exactly, else let the owner pick the playlist."""
+        text = " ".join(text.split())
+        short = re.sub(r"^(new )?cover( for)?\b\s*[:>]?\s*|^>\s*", "", text, flags=re.I)
+        for name in dict.fromkeys((text, short)):
+            ref = self.service.exact_playlist(name) if name else None
+            if ref:
+                return await status.edit(content=await self.change_cover(ref, cover))
+        ref, close = self.service.find_playlist(short)
+        view = CoverView(self, cover, [ref] if ref else close)
+        if len(view.children) == 1:
+            view.stop()
+            return await status.edit(content="You have no playlists yet, so there's nothing to give a cover.")
+        ask = f"I have no playlist called exactly “{short[:100]}”. " if short else ""
+        more = " (Only 100 fit here: for another one, send the picture with its exact name.)" if view.more else ""
+        view.message = status
+        await status.edit(content=f"🖼️ {ask}Which playlist is this cover for?{more}", view=view)
 
     async def find_listed(self, song: ListedSong):
         """Search for one line of a song list and take the best match."""
@@ -866,7 +980,8 @@ def register_commands(bot: MusicBot):
             "line, `song > playlist` to say where each goes), or paste a YouTube or YouTube "
             "Music link (a song or a whole playlist, optionally followed by a playlist name). Or use `/search` "
             "and `/add`. Also: `/newplaylist`, "
-            "`/remove`, `/playlists`, `/show`, `/scan`, `/undo`, `/update`.")
+            "`/remove`, `/playlists`, `/show`, `/cover`, `/scan`, `/undo`, `/update`. Send a picture with a "
+            "playlist's name to make it that playlist's cover.")
 
     @tree.command(name="add", description="Download a YouTube / YouTube Music song or playlist into your library")
     @app_commands.describe(link="YouTube or YouTube Music link", playlist="Playlist to add it to (optional; several: separate with commas)")
@@ -1031,6 +1146,32 @@ def register_commands(bot: MusicBot):
             return await interaction.followup.send(f"⚠️ {e}")
         view = RemoveView(bot, rem)
         view.message = await interaction.followup.send(embed=view.embed(), view=view, wait=True)
+
+    @tree.command(name="cover", description="Change a playlist's cover picture (or remove it)")
+    @app_commands.describe(playlist="The playlist", picture="The new cover (square looks best)",
+                           remove="Remove the playlist's cover instead")
+    @app_commands.autocomplete(playlist=existing_playlist_autocomplete)
+    async def cover_cmd(interaction: discord.Interaction, playlist: str, picture: discord.Attachment | None = None,
+                        remove: bool = False):
+        if await deny(interaction):
+            return
+        if bool(picture) == remove:
+            return await interaction.response.send_message(
+                "Attach a picture, or set `remove` to True (one of the two).", ephemeral=True)
+        await interaction.response.defer()
+        if remove:
+            ref = bot.service.exact_playlist(playlist)
+            return await interaction.followup.send(await bot.change_cover(ref, None) if ref else
+                                                   f"No playlist called “{playlist[:200]}”.")
+        try:
+            cover = await bot.read_cover(picture)
+        except ValueError as e:
+            return await interaction.followup.send(f"⚠️ {e}")
+        # show the picture: Discord doesn't display the one attached to a command
+        import io
+        status = await interaction.followup.send(f"🖼️ New cover for **{playlist[:200]}**…", wait=True,
+                                                 file=discord.File(io.BytesIO(cover[0]), "cover" + cover[1]))
+        await bot.ask_cover(cover, playlist, status)
 
     @tree.command(name="undo", description="Undo the last change the bot made")
     async def undo_cmd(interaction: discord.Interaction):

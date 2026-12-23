@@ -422,6 +422,31 @@ class MusicService:
             ref, _ = self.find_playlist(pl.name)
             return jid, ref or PlaylistRef(pl.name, None, 0)
 
+    def exact_playlist(self, name: str) -> PlaylistRef | None:
+        """The playlist with this name (ignoring case, accents and punctuation); never a partial match."""
+        ref, _ = self.find_playlist(name)
+        return ref if ref and (ref.name.casefold() == name.strip().casefold()
+                               or norm_text(ref.name) == norm_text(name)) else None
+
+    def set_cover(self, ref: PlaylistRef, cover: tuple[bytes, str] | None) -> str:
+        """Give a playlist this cover (see covers.prepare_cover), or take its cover away (None).
+        One undoable batch; a previous cover goes to the quarantine folder. Returns the journal id."""
+        with self._lock:
+            if not ref.path or not os.path.isfile(long_path(ref.path)):
+                raise dl.DownloadError(f"The playlist “{ref.name}” isn't there any more.")
+            pl = load_editable(ref.path)
+            if cover is None and not pl.cover_path():
+                raise dl.DownloadError(f"**{ref.name}** has no cover of its own to remove.")
+            pl.new_cover, pl.remove_cover = cover, cover is None
+            plan = plan_playlist_changes(self.root, [pl], self.playlists_dir)
+            problems = plan.warnings + plan.validate()
+            if problems:
+                raise dl.DownloadError("Cover not changed: " + "; ".join(problems[:3]))
+            plan.title = f"{'Discord' if self.who == 'discord' else 'App'}: " + \
+                         f"{'new cover for' if cover else 'remove the cover of'} {ref.name}"
+            plan.source = self.who
+            return apply_plan(plan)
+
     def playlist_effect(self, prop: Proposal, limit: int = 12) -> str:
         targets = prop.targets()
         if not targets:

@@ -285,11 +285,16 @@ SCHEDULER = _MusicScanScheduler()
 
 
 def playlist_names_in(plan) -> list[str]:
-    """Names of the playlist files a plan writes (they need re-reading in Jellyfin after the scan)."""
+    """Names of the playlists a plan writes, or gives a cover (to be re-read in Jellyfin after the scan)."""
     out = []
     for o in getattr(plan, "ops", []):
         if o.kind == "write" and o.category == "playlist":
             out.append(os.path.splitext(os.path.basename(o.dst))[0])
+    for o in getattr(plan, "ops", []):
+        if o.kind == "write" and o.category == "cover":
+            name = os.path.splitext(os.path.basename(o.dst))[0].removesuffix("-poster")
+            if name not in out:
+                out.append(name)
     return out
 
 

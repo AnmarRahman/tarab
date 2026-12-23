@@ -116,6 +116,10 @@ Other commands:
   TV Shows) from the list. The bot shows the progress and tells you when it's done. Needs a Jellyfin
   API key in Tarab: **Settings → Jellyfin** (create it in Jellyfin: Dashboard → API Keys → +). With the
   key saved, the bot also asks Jellyfin to scan your music by itself after every change it makes.
+- **Change a playlist's cover:** send a picture in the channel with the playlist's name as its text, or
+  use `/cover playlist:… picture:…`. Without a name (or when it doesn't match exactly) the bot asks which
+  playlist it is for. The old cover goes to the quarantine folder, and `/undo` brings it back.
+  `/cover playlist:… remove:True` takes the cover away. Square pictures look best.
 - `/undo` reverses the bot's last change.
 - `/status` shows whether everything is set up.
 - `/update` updates Tarab itself (from GitHub) and yt-dlp, then restarts the bot. Try this first

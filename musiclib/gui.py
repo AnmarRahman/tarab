@@ -27,7 +27,6 @@ from .util import fmt_duration, human_size, long_path, norm_path
 
 APP_NAME = "Tarab"
 ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icon.png")
-SUPPORTED_COVER_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 
 
 # ====================================================================== background work
@@ -1233,23 +1232,13 @@ class PlaylistsTab(QWidget):
                                               "Images (*.jpg *.jpeg *.png *.webp *.bmp *.gif)")
         if not path:
             return
-        ext = os.path.splitext(path)[1].lower()
-        with open(path, "rb") as f:
-            data = f.read()
-        img = QImage.fromData(data)
-        if img.isNull():
-            QMessageBox.warning(self, "Not an image", "That file could not be read as an image.")
+        from .covers import prepare_cover
+        try:
+            with open(path, "rb") as f:
+                data, ext = prepare_cover(f.read())
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "Not an image", str(e))
             return
-        if ext not in SUPPORTED_COVER_EXTS or max(img.width(), img.height()) > 2000:
-            # convert to a reasonably sized JPEG Jellyfin can show
-            from PySide6.QtCore import QBuffer, QByteArray, QIODevice
-            if max(img.width(), img.height()) > 2000:
-                img = img.scaled(2000, 2000, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            ba = QByteArray(); buf = QBuffer(ba); buf.open(QIODevice.WriteOnly)
-            img.save(buf, "JPG", 90)
-            data, ext = bytes(ba), ".jpg"
-        if ext == ".jpeg":
-            ext = ".jpg"
         self.cur.new_cover = (data, ext)
         self.cur.remove_cover = False
         self._changed()

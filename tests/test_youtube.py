@@ -550,6 +550,7 @@ class SongListTests(unittest.TestCase):
             msg = mock.Mock(content="song a > Chill, Fresh List\nsong b\nsong q\nsong c\nsong d", channel=ch)
             msg.author.bot, msg.author.id, ch.id = False, 1, 2
             with mock.patch.object(dl, "search", search):
+                msg.attachments = []
                 await b.on_message(msg)
                 listing = ch.sent[0].last["view"]
                 self.assertEqual([s.pick for s in listing.songs], [0, 0, None, 0, 0])
@@ -645,6 +646,146 @@ class SongListTests(unittest.TestCase):
                 self.assertLessEqual(len(e.description), 4096)
                 self.assertLessEqual(len(e), 6000)
                 self.assertTrue(all(len(f.value) <= 1024 for f in e.fields))
+        asyncio.run(go())
+
+
+def picture(w, h, fmt="PNG", alpha=False):
+    from PySide6.QtCore import QBuffer, QByteArray, QIODevice
+    from PySide6.QtGui import QColor, QImage
+    img = QImage(w, h, QImage.Format_ARGB32 if alpha else QImage.Format_RGB32)
+    img.fill(QColor(200, 30, 30, 120 if alpha else 255))
+    ba = QByteArray(); buf = QBuffer(ba); buf.open(QIODevice.WriteOnly)
+    assert img.save(buf, fmt)
+    return bytes(ba)
+
+
+class FakeAttachment:
+    def __init__(self, data, filename="IMG_1.png", content_type="image/png"):
+        self.data, self.filename, self.content_type, self.size = data, filename, content_type, len(data)
+
+    async def read(self):
+        return self.data
+
+
+class CoverTests(unittest.TestCase):
+    """Changing a playlist's cover from Discord."""
+    setUp = ServiceTests.setUp
+    tearDown = ServiceTests.tearDown
+
+    def test_prepare_cover(self):
+        from PySide6.QtGui import QImage
+        from musiclib.covers import prepare_cover
+        for fmt, ext in (("PNG", ".png"), ("JPG", ".jpg"), ("WEBP", ".webp")):
+            data = picture(300, 300, fmt)
+            self.assertEqual(prepare_cover(data), (data, ext))          # kept byte for byte
+        data, ext = prepare_cover(picture(3000, 1500, "JPG"))
+        img = QImage.fromData(data)
+        self.assertEqual((ext, img.width(), img.height()), (".jpg", 2000, 1000))
+        self.assertEqual(prepare_cover(picture(2100, 2100, alpha=True))[1], ".png")
+        self.assertEqual(prepare_cover(picture(50, 50, "BMP"))[1], ".jpg")
+        # a phone photo stored sideways (EXIF orientation 6) is turned upright
+        jpg = picture(200, 100, "JPG")
+        tiff = b"MM\x00*\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00"
+        exif = b"Exif\x00\x00" + tiff
+        side = jpg[:2] + b"\xff\xe1" + (len(exif) + 2).to_bytes(2, "big") + exif + jpg[2:]
+        img = QImage.fromData(prepare_cover(side)[0])
+        self.assertEqual((img.width(), img.height()), (100, 200))
+        for bad in (b"", b"not a picture"):
+            with self.assertRaises(ValueError):
+                prepare_cover(bad)
+
+    def test_picture_message_menu_command_and_undo(self):
+        from types import SimpleNamespace as NS
+        from musiclib import bot as botmod
+        root = self.root
+        folder = os.path.join(root, "Playlists")
+        with open(os.path.join(folder, "Gym Mix.png"), "wb") as f:       # a cover with another name Jellyfin accepts
+            f.write(picture(10, 10))
+        before = snapshot(root)
+        new, other = picture(400, 400), picture(500, 500, "JPG")
+
+        def covers(name):
+            from musiclib.playlists import cover_files_for
+            return [os.path.basename(p) for p in cover_files_for(os.path.join(folder, name + ".m3u8"))]
+
+        async def go():
+            b = botmod.MusicBot({"library_root": root, "owner_id": 1, "channel_id": 2}, True)
+            b.service = MusicService(root)
+            changed, searched = [], []
+
+            async def after(playlists=None):
+                changed.append(playlists)
+                return ""
+
+            async def search(*a):
+                searched.append(a)
+            b.jellyfin_after_change, b.run_search = after, search
+
+            async def say(text, *files, user=1):
+                ch = FakeChannel()
+                ch.id = 2
+                await b.on_message(NS(author=NS(bot=False, id=user), channel=ch, content=text, attachments=list(files)))
+                return ch.sent[-1].last if ch.sent else None
+
+            # exact name: done at once, the old cover goes to quarantine
+            m = await say("gym mix", FakeAttachment(new))
+            self.assertIn("**Gym Mix** has a new cover", m["content"])
+            self.assertEqual(covers("Gym Mix"), ["Gym Mix-poster.png"])
+            self.assertEqual(changed, [["Gym Mix"]])
+            self.assertEqual(b.service.undo(b.service.last_batch()["id"]), [])
+            self.assertEqual(snapshot(root), before)
+
+            # "cover for X", and replacing a cover Tarab wrote itself with the same file name
+            await say("Cover for Gym Mix", FakeAttachment(new))
+            m = await say("Gym Mix", FakeAttachment(picture(20, 20)))
+            self.assertIn("new cover", m["content"])
+            for _ in range(2):
+                self.assertEqual(b.service.undo(b.service.last_batch()["id"]), [])
+            self.assertEqual(snapshot(root), before)
+
+            # no name / only part of a name: a menu, nothing changed until one is picked
+            for text in ("", "gym"):
+                m = await say(text, FakeAttachment(other, "a.jpg", "image/jpeg"))
+                self.assertIn("Which playlist", m["content"])
+                self.assertEqual(snapshot(root), before)
+            sel = m["view"].children[0]
+            self.assertEqual(sel.options[0].label, "Gym Mix")
+            it = FakeInteraction()
+            with mock.patch.object(type(sel), "values", ["0"]):
+                await sel.callback(it)
+            self.assertIn("new cover", it.edits[-1]["content"])
+            self.assertEqual(covers("Gym Mix"), ["Gym Mix-poster.jpg"])
+
+            # /cover remove, then nothing left to remove, then undo everything
+            cmd = b.tree.get_command("cover").callback
+            said = []
+
+            async def send(content=None, **k):
+                said.append(FakeMessage(content=content, **k))
+                return said[-1]
+            inter = NS(user=NS(id=1), channel_id=2, response=NS(defer=FakeInteraction().defer, send_message=send),
+                       followup=NS(send=send))
+            await cmd(inter, "Gym Mix", None, True)
+            self.assertEqual(covers("Gym Mix"), [])
+            await cmd(inter, "Gym Mix", None, True)
+            self.assertIn("no cover of its own", said[-1].last["content"])
+            await cmd(inter, "Gym Mix", None, False)
+            self.assertIn("Attach a picture", said[-1].last["content"])
+            await cmd(inter, "Gym Mix", FakeAttachment(new), False)
+            self.assertIn("new cover", said[-1].last["content"])
+            self.assertEqual(said[-1].last["file"].filename, "cover.png")
+            for _ in range(3):
+                self.assertEqual(b.service.undo(b.service.last_batch()["id"]), [])
+            self.assertEqual(snapshot(root), before)
+
+            # not a picture, a stranger, and a plain song name still behave
+            m = await say("Gym Mix", FakeAttachment(b"junk"))
+            self.assertIn("can't read that picture", m["content"])
+            self.assertIsNone(await say("Gym Mix", FakeAttachment(new), user=9))
+            self.assertIsNone(await say("some song"))
+            self.assertEqual(searched[0][0], "some song")
+            self.assertEqual(snapshot(root), before)
+            await b.close()
         asyncio.run(go())
 
 
@@ -1029,7 +1170,7 @@ class BotWiringTests(unittest.TestCase):
                     await b.close()
                     return names, why
                 names, why = asyncio.run(build())
-                self.assertEqual(names, ["add", "link", "newplaylist", "playlists", "remove", "scan", "search", "show", "status", "undo", "update"])
+                self.assertEqual(names, ["add", "cover", "link", "newplaylist", "playlists", "remove", "scan", "search", "show", "status", "undo", "update"])
                 self.assertIn("owner", why[0])
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
