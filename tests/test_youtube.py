@@ -789,6 +789,61 @@ class CoverTests(unittest.TestCase):
         asyncio.run(go())
 
 
+class MoveTests(unittest.TestCase):
+    """/move: one song changes position, everything else keeps its order, /undo restores the file."""
+    setUp = ServiceTests.setUp
+    tearDown = ServiceTests.tearDown
+
+    def test_move_command_and_undo(self):
+        from types import SimpleNamespace as NS
+        from musiclib import bot as botmod
+        from musiclib.service import song_key
+        root = self.root
+        folder = os.path.join(root, "Playlists")
+
+        def order(name):
+            return [e.path for e in read_playlist(os.path.join(folder, name + ".m3u8")).entries]
+        name = max((f[:-5] for f in os.listdir(folder) if f.endswith(".m3u8")), key=lambda n: len(order(n)))
+        old = order(name)
+        self.assertGreaterEqual(len(old), 3)
+        before = snapshot(root)
+
+        async def go():
+            b = botmod.MusicBot({"library_root": root, "owner_id": 1, "channel_id": 2}, True)
+            b.service = MusicService(root)
+            changed, said = [], []
+
+            async def after(playlists=None):
+                changed.append(playlists)
+                return ""
+
+            async def send(content=None, **k):
+                said.append(content)
+
+            async def defer():
+                pass
+            b.jellyfin_after_change = after
+            inter = NS(user=NS(id=1), channel_id=2, response=NS(defer=defer, send_message=send), followup=NS(send=send))
+            cmd = b.tree.get_command("move").callback
+            for args, text in ((("nope", song_key(old[0]), 1), "No playlist called"),
+                               ((name, "zzz no such song", 1), "can't find"),
+                               ((name, song_key(old[0]), 1), "already number 1"),
+                               ((name, song_key(old[-1]), 9999), f"already number {len(old)}")):
+                await cmd(inter, *args)
+                self.assertIn(text, said[-1])
+            self.assertEqual((snapshot(root), changed), (before, []))
+            for start, pos, want in ((-1, 1, [old[-1]] + old[:-1]), (0, 2, [old[1], old[0]] + old[2:]),
+                                     (0, 9999, old[1:] + [old[0]])):
+                await cmd(inter, name, song_key(old[start]), pos)
+                self.assertEqual(order(name), want)
+                self.assertIn(f"**{min(pos, len(old))}. ", said[-1])
+                self.assertEqual(changed.pop(), [name])
+                self.assertEqual(b.service.undo(b.service.last_batch()["id"]), [])
+                self.assertEqual(snapshot(root), before)
+            await b.close()
+        asyncio.run(go())
+
+
 class RenameTests(unittest.TestCase):
     """/rename: the file and its cover get the new name, the songs stay, /undo brings the old name back."""
     setUp = ServiceTests.setUp
@@ -1351,7 +1406,7 @@ class BotWiringTests(unittest.TestCase):
                     await b.close()
                     return names, why
                 names, why = asyncio.run(build())
-                self.assertEqual(names, ["add", "cover", "link", "newplaylist", "playlists", "remove", "rename", "scan", "search", "show", "status", "undo", "update"])
+                self.assertEqual(names, ["add", "cover", "link", "move", "newplaylist", "playlists", "remove", "rename", "scan", "search", "show", "status", "undo", "update"])
                 self.assertIn("owner", why[0])
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

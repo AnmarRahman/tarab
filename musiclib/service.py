@@ -428,6 +428,36 @@ class MusicService:
         return ref if ref and (ref.name.casefold() == name.strip().casefold()
                                or norm_text(ref.name) == norm_text(name)) else None
 
+    def move_song(self, ref: PlaylistRef, song: str, position: int) -> tuple[int, int, list[str]]:
+        """Put a song of a playlist at this position (1 = first; past the end = last). One undoable batch.
+        Returns (old position, new position, the playlist's songs in their new order)."""
+        with self._lock:
+            if not ref.path or not os.path.isfile(long_path(ref.path)):
+                raise dl.DownloadError(f"The playlist “{ref.name}” isn't there any more.")
+            pl = load_editable(ref.path)
+            old = next((i for i, p in enumerate(pl.entries) if norm_path(p) == norm_path(song)), None)
+            if old is None:
+                raise dl.DownloadError(f"That song isn't in **{ref.name}** any more.")
+            new = max(1, min(position, len(pl.entries))) - 1
+            if new == old:
+                raise dl.DownloadError(f"**{self.song_label(song)}** is already number {old + 1}.")
+            pl.entries.insert(new, pl.entries.pop(old))
+            lib = self.library()
+
+            def info(p):
+                t = lib.track(p)
+                return (t.duration, f"{t.display_artist} - {t.title}" if t.display_artist else t.title) \
+                    if t and t.title else None
+            plan = plan_playlist_changes(self.root, [pl], self.playlists_dir, track_info=info)
+            problems = plan.warnings + plan.validate()
+            if problems or not plan.ops:
+                raise dl.DownloadError("Not moved: " + ("; ".join(problems[:3]) or "nothing to change"))
+            plan.title = f"{'Discord' if self.who == 'discord' else 'App'}: move {self.song_label(song)} " \
+                         f"to number {new + 1} in {ref.name}"
+            plan.source = self.who
+            apply_plan(plan)
+            return old + 1, new + 1, [self.song_label(p) for p in pl.entries]
+
     def rename_playlist(self, ref: PlaylistRef, name: str) -> tuple[str, PlaylistRef]:
         """Rename a playlist's file; its cover follows. One undoable batch. Returns (journal id, new ref)."""
         with self._lock:

@@ -1008,7 +1008,7 @@ def register_commands(bot: MusicBot):
             "line, `song > playlist` to say where each goes), or paste a YouTube or YouTube "
             "Music link (a song or a whole playlist, optionally followed by a playlist name). Or use `/search` "
             "and `/add`. Also: `/newplaylist`, "
-            "`/remove`, `/playlists`, `/show`, `/cover`, `/rename`, `/scan`, `/undo`, `/update`. Send a picture with a "
+            "`/remove`, `/playlists`, `/show`, `/cover`, `/rename`, `/move`, `/scan`, `/undo`, `/update`. Send a picture with a "
             "playlist's name to make it that playlist's cover.")
 
     @tree.command(name="add", description="Download a YouTube / YouTube Music song or playlist into your library")
@@ -1223,6 +1223,41 @@ def register_commands(bot: MusicBot):
         status = await interaction.followup.send(f"🖼️ New cover for **{playlist[:200]}**…", wait=True,
                                                  file=discord.File(io.BytesIO(cover[0]), "cover" + cover[1]))
         await bot.ask_cover(cover, playlist, status)
+
+    @tree.command(name="move", description="Change the order of a playlist: put a song at another position")
+    @app_commands.describe(playlist="The playlist", song="The song to move (start typing to search)",
+                           position="Its new number in the playlist (1 = first; a big number = last)")
+    @app_commands.autocomplete(playlist=existing_playlist_autocomplete, song=song_autocomplete)
+    async def move_cmd(interaction: discord.Interaction, playlist: str, song: str,
+                       position: app_commands.Range[int, 1, 100000]):
+        if await deny(interaction):
+            return
+        svc = bot.service
+        ref = svc.exact_playlist(playlist)
+        if not ref:
+            return await interaction.response.send_message(
+                f"No playlist called “{playlist[:200]}”. Pick one from the list while typing.", ephemeral=True)
+        await interaction.response.defer()
+        path, close = await asyncio.to_thread(svc.resolve_song, song, ref)
+        if not path:
+            if close:
+                lines = [f"Several songs match “{song[:200]}” in **{ref.name}**; pick one from the list while typing:"]
+                return await interaction.followup.send("\n".join(lines + [f"• {l}" for l, _ in close[:10]])[:1900])
+            return await interaction.followup.send(f"I can't find “{song[:200]}” in **{ref.name}**.")
+        try:
+            async with bot.job_lock:
+                old, new, songs = await asyncio.to_thread(svc.move_song, ref, path, position)
+        except (dl.DownloadError, LibraryBusy) as e:
+            return await interaction.followup.send(f"⚠️ {e}")
+        except Exception as e:
+            log.exception("moving a song failed")
+            return await interaction.followup.send(f"⚠️ Not moved: {str(e)[:500]}")
+        note = await bot.jellyfin_after_change([ref.name])
+        first = max(0, new - 3)
+        around = [f"**{i}. {s[:120]}** ⬅️" if i == new else f"{i}. {s[:120]}"
+                  for i, s in enumerate(songs[first:new + 2], first + 1)]
+        await interaction.followup.send(f"↕️ Moved from number {old} to {new} in **{ref.name}**:\n" +
+                                        "\n".join(around) + f"\n`/undo` puts it back.{note}")
 
     @tree.command(name="undo", description="Undo the last change the bot made")
     async def undo_cmd(interaction: discord.Interaction):
