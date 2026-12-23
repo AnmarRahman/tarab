@@ -789,6 +789,128 @@ class CoverTests(unittest.TestCase):
         asyncio.run(go())
 
 
+class JellyfinCoverTests(unittest.TestCase):
+    """Covers are sent to Jellyfin, after it has re-read the playlists (which makes it draw a collage)."""
+
+    def test_album_and_chosen_covers_reach_jellyfin(self):
+        import base64
+        import http.server
+        import json
+        import threading
+        import time as _t
+        from musiclib import jellyfin
+        from musiclib.covers import wanted_covers
+        from musiclib.ops import APP_DIR_NAME
+        tmp = tempfile.mkdtemp(prefix="tarab-jf-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        red, chosen, mine = picture(500, 500, "JPG"), picture(300, 300), picture(640, 640, "JPG")
+        from PySide6.QtCore import QBuffer, QByteArray, QIODevice
+        from PySide6.QtGui import QColor, QImage
+
+        def colour(n):
+            img = QImage(100, 100, QImage.Format_RGB32); img.fill(QColor.fromHsv(n * 40 % 360, 255, 220))
+            ba = QByteArray(); b = QBuffer(ba); b.open(QIODevice.WriteOnly); img.save(b, "PNG")
+            return bytes(ba)
+
+        def song(name, art):
+            from mutagen.mp4 import MP4, MP4Cover
+            p = os.path.join(tmp, name + ".m4a")
+            shutil.copy2(OPEN_ROAD, p)
+            f = MP4(p)
+            f.pop("covr", None)
+            if art:
+                f["covr"] = [MP4Cover(art)]
+            f.save()
+            return name + ".m4a"
+        album = [song(f"a{i}", red) for i in range(8)]
+        mixed = [song(f"m{i}", colour(i)) for i in range(6)]
+        bare = [song(f"n{i}", None) for i in range(3)]
+        lists = {"Álbum ألبوم": album + mixed[:1] + bare, "Mixed": album[:5] + mixed, "Bare": bare, "Two": album[:2],
+                 "Chosen": mixed, "ByHand": album}
+        for n, songs in lists.items():
+            with open(os.path.join(tmp, n + ".m3u8"), "w", encoding="utf-8") as f:
+                f.write("#EXTM3U\n" + "\n".join(songs) + "\n")
+        with open(os.path.join(tmp, "Chosen-poster.png"), "wb") as f:
+            f.write(chosen)
+        os.makedirs(os.path.join(tmp, APP_DIR_NAME, "quarantine"))
+        shutil.copy2(os.path.join(tmp, "Mixed.m3u8"), os.path.join(tmp, APP_DIR_NAME, "quarantine", "Old.m3u8"))
+        want = wanted_covers(tmp)
+        self.assertEqual(want, {"Álbum ألبوم": (red, ".jpg", False), "ByHand": (red, ".jpg", False),
+                                "Chosen": (chosen, ".png", True)})
+
+        # two albums in one playlist: the one it is named after gives the cover, no name means a mix
+        from musiclib.covers import album_art
+        from mutagen.mp4 import MP4
+        two = [os.path.join(tmp, s) for s in album[:4]] + [os.path.join(tmp, song(f"o{i}", colour(3))) for i in range(3)]
+        for i, p in enumerate(two):
+            f = MP4(p)
+            f["\xa9alb"] = ["The Other One" if i < 4 else "1989 (Deluxe) [X]"]
+            f.save()
+        self.assertEqual(album_art(two, "Some Singer - 1989"), (colour(3), ".png"))
+        self.assertEqual(album_art(two, "The Other One"), (red, ".jpg"))
+        self.assertIsNone(album_art(two, "My favourites"))
+
+        collage = {"ImageType": "Primary", "Path": "C:\\data\\metadata\\poster.png", "Width": 600, "Height": 600,
+                   "Size": 7}
+        ids = {str(i): n for i, n in enumerate(lists)}
+        shown = {i: dict(collage) for i in ids}
+        hand = next(i for i, n in ids.items() if n == "ByHand")
+        shown[hand].update(Path="C:\\data\\metadata\\poster.jpg", Width=640, Height=640, Size=len(mine))
+        posts = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def answer(self, obj=None):
+                b = json.dumps(obj).encode() if obj is not None else b""
+                self.send_response(200 if b else 204)
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_GET(self):
+                if "/Images" in self.path:
+                    return self.answer([shown[self.path.split("/")[2]]])
+                if "Playlist" in self.path:
+                    return self.answer({"Items": [{"Id": i, "Name": n, "Path": f"C:\\Music\\{n}.m3u8"}
+                                                  for i, n in ids.items()] +
+                                        [{"Id": "x", "Name": "Chosen", "Path": "C:\\data\\playlists\\Chosen"}]})
+                if "ScheduledTasks" in self.path:
+                    return self.answer([])
+                self.answer([{"Name": "Music", "ItemId": "m", "CollectionType": "music", "Locations": [tmp]}])
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                i = self.path.split("/")[2]
+                if self.path.endswith("/Images/Primary"):
+                    data = base64.b64decode(body, validate=True)
+                    posts.append((ids[i], self.headers["Content-Type"], data))
+                    shown[i] = dict(collage, Path="C:\\data\\metadata\\poster.x", Width=1, Size=len(data))
+                elif i in ids:      # re-read: a moment later Jellyfin draws its collage over the cover
+                    threading.Timer(0.25, lambda: shown.__setitem__(i, dict(collage))).start()
+                self.answer()
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close); self.addCleanup(srv.shutdown)
+        jf = jellyfin.Jellyfin(f"http://127.0.0.1:{srv.server_port}", "k")
+        with mock.patch.object(jellyfin, "PLAYLIST_SETTLE_SECONDS", 0.2):
+            self.assertEqual(sorted(jellyfin.sync_covers(tmp, jf)), ["Chosen", "Álbum ألبوم"])
+            self.assertEqual(sorted(posts), [("Chosen", "image/png", chosen), ("Álbum ألبوم", "image/jpeg", red)])
+            self.assertEqual(jellyfin.sync_covers(tmp, jf), [])         # nothing to do the second time
+            posts.clear()
+            # a scan with a changed playlist: the cover is back in the end
+            sched = jellyfin._MusicScanScheduler()
+            with mock.patch.object(jellyfin, "Jellyfin", lambda *a: jf), mock.patch.object(jellyfin, "QUIET_SECONDS", 0):
+                sched.request(tmp, ["Chosen"])
+                sched._thread.join(15)
+            _t.sleep(0.3)
+            self.assertEqual({p[0] for p in posts}, {"Chosen"})
+            self.assertEqual({ids[i]: s["Size"] for i, s in shown.items()},
+                             {"Álbum ألبوم": len(red), "Chosen": len(chosen), "ByHand": len(mine), "Mixed": 7,
+                              "Bare": 7, "Two": 7})
+
+
 class PlaylistOrderTests(unittest.TestCase):
     """A YouTube playlist becomes a Tarab playlist in the same order, songs you already had included."""
     setUp = ServiceTests.setUp
@@ -1076,6 +1198,9 @@ class ScanSchedulerTests(unittest.TestCase):
 
             def scan_all(self):
                 calls.append("all")
+
+            def send_covers(self, wanted):
+                return []
 
             def refresh_playlists(self, names):
                 refreshed.append(names)

@@ -663,6 +663,29 @@ class MusicBot(discord.Client):
         n = await asyncio.to_thread(self.service.clean_old_staging)
         if n:
             log.info("removed %d unconfirmed download folder(s)", n)
+        self._covers_task = asyncio.create_task(self.covers_at_start())
+
+    async def covers_at_start(self):
+        """Bring the playlist covers in Jellyfin up to date (e.g. right after an update of Tarab)."""
+        if not self.cfg.get("jellyfin_autoscan", True) or not jellyfin.configured():
+            return
+        await self.wait_until_ready()
+        await self.send_covers()
+
+    async def send_covers(self):
+        """Send Jellyfin the covers it doesn't show yet, and say so in the channel."""
+        try:
+            done = await asyncio.to_thread(jellyfin.sync_covers, self.service.root)
+        except jellyfin.JellyfinError as e:
+            log.warning("couldn't send the covers: %s", e)
+            return
+        except Exception:
+            log.exception("sending the covers failed")
+            return
+        ch = self.get_channel(self.cfg.get("channel_id") or 0)
+        if done and ch:
+            names = ", ".join(f"**{n}**" for n in done[:30]) + ("…" if len(done) > 30 else "")
+            await ch.send(f"🖼️ Updated {len(done)} playlist cover(s) in Jellyfin: {names}"[:1900])
 
     async def on_ready(self):
         for g in self.guilds:   # per-server sync: commands show up at once
@@ -1054,7 +1077,11 @@ def register_commands(bot: MusicBot):
             return await interaction.followup.send(f"⚠️ {e}")
         status = await interaction.channel.send(f"🔄 Jellyfin is scanning {what}…")
         await interaction.followup.send(f"Started a scan of {what}.", ephemeral=True)
-        bot.loop.create_task(bot.follow_scan(jf, status, what))
+
+        async def follow():
+            await bot.follow_scan(jf, status, what)
+            await bot.send_covers()
+        bot.loop.create_task(follow())
 
     @tree.command(name="search", description="Search YouTube Music / YouTube by song name, then pick one to download")
     @app_commands.describe(query="Song name (add the artist for a better match)",

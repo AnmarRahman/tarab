@@ -120,6 +120,9 @@ Other commands:
   use `/cover playlist:… picture:…`. Without a name (or when it doesn't match exactly) the bot asks which
   playlist it is for. The old cover goes to the quarantine folder, and `/undo` brings it back.
   `/cover playlist:… remove:True` takes the cover away. Square pictures look best.
+- **Covers in Jellyfin:** with a Jellyfin API key saved, Tarab sends the covers to Jellyfin after each scan it
+  starts and when the bot starts. A playlist that is really an album (nearly all songs have the same art)
+  gets that art as one picture instead of Jellyfin's four tiles, unless you gave it a cover.
 - `/undo` reverses the bot's last change.
 - `/status` shows whether everything is set up.
 - `/update` updates Tarab itself (from GitHub) and yt-dlp, then restarts the bot. Try this first
