@@ -81,15 +81,18 @@ def check() -> tuple[bool, Release]:
     return parse_version(r.version) > parse_version(__version__), r
 
 
+def _old_exes(folder: str) -> list[str]:
+    try:
+        return [os.path.join(folder, f) for f in os.listdir(folder) if re.fullmatch(r"Tarab\.old(-\d+)?\.exe", f)]
+    except OSError:
+        return []
+
+
 def cleanup_old() -> None:
-    """Remove the previous exe left by an update (it was still running back then)."""
+    """Remove exes left by updates. One that is still running can't be removed: it goes next time."""
     if is_frozen():
-        old = os.path.join(os.path.dirname(exe_path()), "Tarab.old.exe")
-        try:
-            if os.path.exists(old):
-                os.remove(old)
-        except OSError:
-            pass
+        for old in _old_exes(os.path.dirname(exe_path())):
+            _rm(old)
 
 
 def install(r: Release, progress: Callable[[str], None] | None = None) -> str:
@@ -126,7 +129,14 @@ def install(r: Release, progress: Callable[[str], None] | None = None) -> str:
             _rm(new)
             raise UpdateError("The downloaded file isn't a Windows program, so it was thrown away.")
     say("Installing…")
-    _rm(old)
+    # A Tarab window opened before an earlier update still runs from Tarab.old.exe, which Windows won't
+    # let us overwrite: then this copy gets another name.
+    for p in _old_exes(folder):
+        _rm(p)
+    n = 1
+    while os.path.exists(old):
+        n += 1
+        old = os.path.join(folder, f"Tarab.old-{n}.exe")
     try:
         os.replace(cur, old)
     except OSError as e:

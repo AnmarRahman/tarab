@@ -747,6 +747,12 @@ class UpdaterTests(unittest.TestCase):
                     updater.install(rel)
                 self.assertEqual(read(cur), new_bytes)
                 self.assertEqual(read(os.path.join(tmp, "Tarab.old.exe")), b"MZ old")
+                # an app window still running from the last update's Tarab.old.exe must not block the next
+                real_rm = updater._rm
+                with mock.patch.object(updater, "_rm", lambda p: None if p.endswith("old.exe") else real_rm(p)), \
+                        mock.patch.object(updater, "_get", lambda url, timeout=20: (good + "  Tarab.exe").encode()):
+                    updater.install(rel)
+                self.assertEqual(sorted(os.listdir(tmp)), ["Tarab.exe", "Tarab.old-2.exe", "Tarab.old.exe"])
                 updater.cleanup_old()
                 self.assertEqual(sorted(os.listdir(tmp)), ["Tarab.exe"])
         finally:
