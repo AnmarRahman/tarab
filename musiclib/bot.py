@@ -24,7 +24,6 @@ from .ops import LibraryBusy
 from .service import MusicService, PlaylistRef, Proposal, Removal
 
 log = logging.getLogger("musicbot")
-LIBRARY_ONLY = "__library_only__"
 VIEW_TIMEOUT = 24 * 3600
 COLOR = 0x1DB954
 
@@ -64,29 +63,41 @@ class ProposalView(discord.ui.View):
         if close:
             keys = {p.name for p in close}
             pls = close + [p for p in pls if p.name not in keys]
-        opts = [discord.SelectOption(label="📚 Library only (no playlist)", value=LIBRARY_ONLY)]
-        opts += [discord.SelectOption(label=p.name[:100], value=p.name[:100], description=f"{p.count} songs")
-                 for p in pls[:99]]
-        chunks = [opts[i:i + 25] for i in range(0, len(opts), 25)][:4]
-        for n, ch in enumerate(chunks):
-            first, last = ch[0].label.lstrip("📚 "), ch[-1].label
-            ph = "Choose the playlist…" if len(chunks) == 1 else f"Playlists {first[:12]} … {last[:12]}"
-            sel = discord.ui.Select(placeholder=ph, options=ch, row=n)
-            sel.callback = self._make_select(sel)
+        # Discord allows 25 options per menu: split into up to 4 menus. Each takes several choices, and the
+        # choices of all menus (and new playlists) add up.
+        self.menus: list[tuple[discord.ui.Select, list[PlaylistRef]]] = []
+        chunks = [pls[i:i + 25] for i in range(0, len(pls), 25)][:4]
+        for n, refs in enumerate(chunks):
+            ph = "Choose playlists (one or more)…" if len(chunks) == 1 else \
+                f"{refs[0].name[:18]} … {refs[-1].name[:18]} (pick one or more)"
+            sel = discord.ui.Select(placeholder=ph, row=n, min_values=0, max_values=len(refs), options=[
+                discord.SelectOption(label=p.name[:100] or "?", value=str(i), description=f"{p.count} songs")
+                for i, p in enumerate(refs)])
+            sel.callback = self._make_select(sel, refs)
+            self.menus.append((sel, refs))
             self.add_item(sel)
         self.add_btn = discord.ui.Button(label="Add", style=discord.ButtonStyle.success, emoji="✅", row=4)
         self.add_btn.callback = self._add
         self.new_btn = discord.ui.Button(label="New playlist", style=discord.ButtonStyle.primary, emoji="➕", row=4)
         self.new_btn.callback = self._new_playlist
+        self.clear_btn = discord.ui.Button(label="Clear playlists", style=discord.ButtonStyle.secondary, row=4)
+        self.clear_btn.callback = self._clear
         self.cancel_btn = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary, emoji="✖️", row=4)
         self.cancel_btn.callback = self._cancel
         self.add_item(self.add_btn)
         self.add_item(self.new_btn)
+        self.add_item(self.clear_btn)
         self.add_item(self.cancel_btn)
-        self.add_btn.disabled = self.prop.playlist is None and not self._has_work()
+        self._sync()
 
-    def _has_work(self) -> bool:
-        return any(True for _ in self.prop.items)
+    def _sync(self):
+        """Tick the chosen playlists in the menus (Discord forgets them otherwise) and set the buttons."""
+        chosen = {r.key for r in self.prop.playlists}
+        for sel, refs in self.menus:
+            for opt, ref in zip(sel.options, refs):
+                opt.default = ref.key in chosen
+        self.add_btn.disabled = not self.prop.playlists and not self.prop.items
+        self.clear_btn.disabled = not self.prop.playlists
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.bot.cfg.get("owner_id"):
@@ -98,29 +109,30 @@ class ProposalView(discord.ui.View):
         p = self.prop
         e = discord.Embed(title=p.title[:250], url=p.link.url, color=COLOR,
                           description="\n".join(self.bot.service.describe(p))[:3900])
-        target = p.playlist.name + (" (new)" if p.playlist and p.playlist.path is None else "") if p.playlist \
-            else "— library only —"
-        e.add_field(name="Playlist", value=target[:1000], inline=False)
+        target = ", ".join(r.name + (" (new)" if r.path is None else "") for r in p.playlists) or "— library only —"
+        e.add_field(name="Playlists" if len(p.playlists) > 1 else "Playlist", value=target[:1000], inline=False)
         if self.result:
             e.add_field(name="Result", value=self.result[:1000], inline=False)
             e.set_footer(text="Done · /undo reverses it" if self.result.startswith("✅") else "Nothing was changed.")
             return e
         e.add_field(name="What happens when you press Add", value=self.bot.service.playlist_effect(p)[:1000],
                     inline=False)
-        e.set_footer(text="Nothing has changed yet. Pick another playlist below if you like.")
+        e.set_footer(text="Nothing has changed yet. You can pick several playlists below.")
         return e
 
-    def _make_select(self, sel: discord.ui.Select):
+    def _make_select(self, sel: discord.ui.Select, refs: list[PlaylistRef]):
         async def cb(interaction: discord.Interaction):
-            v = sel.values[0]
-            if v == LIBRARY_ONLY:
-                self.prop.playlist = None
-            else:
-                ref, _ = self.bot.service.find_playlist(v)
-                self.prop.playlist = ref or self.bot.service.new_playlist_ref(v)
-            self.add_btn.disabled = self.prop.playlist is None and not self._has_work()
+            here = {r.key for r in refs}      # this menu's choice replaces only its own playlists
+            self.prop.playlists = [r for r in self.prop.playlists if r.key not in here] + \
+                [refs[int(v)] for v in sel.values]
+            self._sync()
             await interaction.response.edit_message(embed=self.embed(), view=self)
         return cb
+
+    async def _clear(self, interaction: discord.Interaction):
+        self.prop.playlists = []
+        self._sync()
+        await interaction.response.edit_message(embed=self.embed(), view=self)
 
     def _finish(self):
         for c in self.children:
@@ -130,8 +142,8 @@ class ProposalView(discord.ui.View):
     async def _new_playlist(self, interaction: discord.Interaction):
         view = self
         suggested = self.bot.service.suggested_playlist_name(self.prop)
-        if self.prop.playlist and self.prop.playlist.path is None:
-            suggested = self.prop.playlist.name
+        if any(r.path is None for r in self.prop.playlists):
+            suggested = ""      # the suggested name is taken by the first new playlist: this is another one
 
         class NameModal(discord.ui.Modal, title="New playlist"):
             name = discord.ui.TextInput(label="Playlist name", default=suggested[:100] or None,
@@ -141,8 +153,10 @@ class ProposalView(discord.ui.View):
                 n = str(self.name.value).strip()
                 svc = view.bot.service
                 exact = [p for p in svc.playlists() if p.name.casefold() == n.casefold()]
-                view.prop.playlist = exact[0] if exact else svc.new_playlist_ref(n)
-                view.add_btn.disabled = False
+                ref = exact[0] if exact else svc.new_playlist_ref(n)
+                if n and ref.key not in {r.key for r in view.prop.playlists}:
+                    view.prop.playlists.append(ref)
+                view._sync()
                 note = f"“{exact[0].name}” already exists: the songs are added to it." if exact else None
                 await modal_interaction.response.edit_message(content=note, embed=view.embed(), view=view)
 
@@ -171,17 +185,25 @@ class ProposalView(discord.ui.View):
             bits = []
             if p.n_new:
                 bits.append(f"{p.n_new} new song(s) in the library")
-            if p.playlist:
-                bits.append(f"playlist **{p.playlist.name}** updated")
+            written = {n.casefold() for n in jellyfin.playlist_names_in(plan)}
+            if len(written) == 1:
+                bits.append(f"playlist **{jellyfin.playlist_names_in(plan)[0]}** updated")
+            elif written:
+                bits.append(f"{len(written)} playlists updated")
             if dupes:
                 bits.append(f"{dupes} duplicate download(s) set aside (you already had them)")
             msg = "✅ Done: " + ", ".join(bits) + "." + \
                 await self.bot.jellyfin_after_change(jellyfin.playlist_names_in(plan)) + \
                   "\nChanged your mind? `/undo`"
-            if p.playlist:
-                ref, _ = self.bot.service.find_playlist(p.playlist.name)
-                n = f" (now {ref.count} songs)" if ref else ""
-                self.result = f"✅ Added to **{p.playlist.name}**{n}."
+            if p.playlists:
+                counts = {r.name.casefold(): r.count for r in self.bot.service.playlists()}
+                lines = []
+                for r in p.playlists:
+                    n = counts.get(r.name.casefold())
+                    now = f" (now {n} songs)" if n is not None else ""
+                    lines.append(f"✅ Added to **{r.name}**{now}." if r.name.casefold() in written
+                                 else f"✅ Already in **{r.name}**{now}.")
+                self.result = "\n".join(lines)
             else:
                 self.result = "✅ Added to your library (no playlist)."
         await interaction.edit_original_response(content=msg, embed=self.embed(), view=None)
@@ -542,20 +564,13 @@ class MusicBot(discord.Client):
             last.update(t=now, msg=msg)
             asyncio.run_coroutine_threadsafe(status.edit(content=f"⏳ {msg}"), loop)
 
-        ref, close = (None, [])
-        note = ""
-        if playlist_name:
-            ref, close = svc.find_playlist(playlist_name)
-            if not ref and close:
-                note = f"Several playlists match “{playlist_name}”: pick one below."
-            elif not ref:
-                ref = svc.new_playlist_ref(playlist_name)
-                note = f"No playlist called “{playlist_name}” yet: pressing Add creates it."
+        refs, close, notes = svc.resolve_playlists(playlist_name)
+        note = "\n".join(notes)[:1000]
         if self.job_lock.locked():
             await status.edit(content="⏳ Waiting for the previous request to finish…")
         try:
             async with self.job_lock:
-                prop = await asyncio.to_thread(svc.prepare, text, ref, progress)
+                prop = await asyncio.to_thread(svc.prepare, text, refs, progress)
         except dl.DownloadError as e:
             await status.edit(content=f"⚠️ {str(e)[:1800]}")
             return
@@ -564,9 +579,9 @@ class MusicBot(discord.Client):
             await status.edit(content=f"⚠️ Something went wrong: {type(e).__name__}: {str(e)[:1500]}")
             return
         view = ProposalView(self, prop, close)
-        if not prop.playlist:
+        if not prop.playlists:
             sug = svc.suggested_playlist_name(prop)
-            ask = "Where should the songs go? Choose a playlist below, or press **➕ New playlist**" + \
+            ask = "Where should the songs go? Choose one or more playlists below, or press **➕ New playlist**" + \
                   (f" (it suggests “{sug}”)" if sug else "") + ", then press **Add**."
             note = (note + "\n" if note else "") + ask
         await status.edit(content=note or None, embed=view.embed(), view=view)
@@ -578,12 +593,20 @@ def register_commands(bot: MusicBot):
 
     async def playlist_autocomplete(interaction: discord.Interaction, current: str):
         pls = bot.service.playlists()
-        cur = current.strip().casefold()
-        hits = [p for p in pls if cur in p.name.casefold()] if cur else pls
-        out = [app_commands.Choice(name=f"{p.name} ({p.count})"[:100], value=p.name[:100]) for p in hits[:24]]
-        if cur and not any(p.name.casefold() == cur for p in pls):
-            out.insert(0, app_commands.Choice(name=f"➕ New playlist: {current.strip()}"[:100],
-                                              value=current.strip()[:100]))
+        # several playlists: "Gym Mix, Road" completes the last name and keeps the ones before it
+        before, _, last = current.rpartition(",")
+        prefix = before.strip() + ", " if before.strip() else ""
+        cur = last.strip().casefold()
+        used = {n.strip().casefold() for n in before.split(",")}
+        hits = [p for p in pls if cur in p.name.casefold() and p.name.casefold() not in used]
+        out = [app_commands.Choice(name=f"{prefix}{p.name} ({p.count})"[-100:], value=prefix + p.name)
+               for p in hits if len(prefix + p.name) <= 100][:24]
+        if prefix:      # a playlist whose own name contains the comma
+            out = [app_commands.Choice(name=f"{p.name} ({p.count})"[:100], value=p.name) for p in pls
+                   if current.strip().casefold() in p.name.casefold() and len(p.name) <= 100] + out
+        if cur and not any(p.name.casefold() == cur for p in pls) and len(prefix + last.strip()) <= 100:
+            out.insert(0, app_commands.Choice(name=f"{prefix}➕ New playlist: {last.strip()}"[-100:],
+                                              value=prefix + last.strip()))
         return out[:25]
 
     async def deny(interaction: discord.Interaction) -> bool:
@@ -606,7 +629,7 @@ def register_commands(bot: MusicBot):
             "`/remove`, `/playlists`, `/show`, `/scan`, `/undo`, `/update`.")
 
     @tree.command(name="add", description="Download a YouTube / YouTube Music song or playlist into your library")
-    @app_commands.describe(link="YouTube or YouTube Music link", playlist="Playlist to add it to (optional)")
+    @app_commands.describe(link="YouTube or YouTube Music link", playlist="Playlist to add it to (optional; several: separate with commas)")
     @app_commands.autocomplete(playlist=playlist_autocomplete)
     async def add_cmd(interaction: discord.Interaction, link: str, playlist: str | None = None):
         if await deny(interaction):
@@ -680,7 +703,7 @@ def register_commands(bot: MusicBot):
 
     @tree.command(name="search", description="Search YouTube Music / YouTube by song name, then pick one to download")
     @app_commands.describe(query="Song name (add the artist for a better match)",
-                           playlist="Playlist to add it to (optional; you can also choose after the download)")
+                           playlist="Playlist(s), separated by commas (optional; you can also choose after the download)")
     @app_commands.autocomplete(playlist=playlist_autocomplete)
     async def search_cmd(interaction: discord.Interaction, query: str, playlist: str | None = None):
         if await deny(interaction):

@@ -373,6 +373,102 @@ class DiscordCardTests(unittest.TestCase):
         self.assertEqual(last["embed"].footer.text, "Done · /undo reverses it")
 
 
+class SeveralPlaylistsTests(unittest.TestCase):
+    """One download can go into several playlists at once: one Add, one undo."""
+    setUp = ServiceTests.setUp
+    tearDown = ServiceTests.tearDown
+    _probe = ServiceTests._probe
+    _download = ServiceTests._download
+    _svc = ServiceTests._svc
+
+    def _names(self, playlist):
+        return [os.path.basename(e.path) for e in
+                read_playlist(os.path.join(self.root, "Playlists", playlist + ".m3u8")).entries]
+
+    def test_card_picks_several_playlists_and_undo_reverts_all(self):
+        from musiclib.bot import MusicBot, ProposalView
+        self.fake_videos = {"AAAAAAAAAAA": {"title": "Brand New", "artist": "New Band"}}
+        before = snapshot(self.root)
+        root = self.root
+
+        class Resp:
+            async def defer(self):
+                pass
+
+            async def edit_message(self, **k):
+                pass
+
+            async def send_modal(self, modal):
+                self.modal = modal
+
+        class Inter:
+            def __init__(self):
+                self.response, self.edits = Resp(), []
+
+            async def edit_original_response(self, **k):
+                self.edits.append(k)
+
+        async def go():
+            b = MusicBot({"library_root": root, "owner_id": 1, "channel_id": 2}, True)
+            b.service = self._svc()
+            changed = []
+
+            async def after(playlists=None):
+                changed.append(sorted(playlists)); return ""
+            b.jellyfin_after_change = after
+            prop = b.service.prepare("https://www.youtube.com/watch?v=AAAAAAAAAAA", None)
+            v = ProposalView(b, prop)
+            self.assertFalse(v.add_btn.disabled)                         # library only is still possible
+            self.assertTrue(v.clear_btn.disabled)
+            sel, refs = v.menus[0]
+            self.assertEqual((sel.min_values, sel.max_values), (0, len(refs)))
+            idx = {r.name: str(i) for i, r in enumerate(refs)}
+            sel._values = [idx["Chill"], idx["Gym Mix"]]
+            await sel.callback(Inter())
+            self.assertEqual([r.name for r in prop.playlists], ["Chill", "Gym Mix"])
+            self.assertEqual(sum(o.default for o in sel.options), 2)     # both stay ticked in the menu
+            it = Inter()
+            await v.new_btn.callback(it)                                 # …and a new one on top
+            it.response.modal.name._value = "Chi"                        # similar to Chill, but not Chill
+            await it.response.modal.on_submit(Inter())
+            self.assertEqual(v.embed().fields[0].value, "Chill, Gym Mix, Chi (new)")
+            it = Inter()
+            await v._add(it)
+            await b.close()
+            return b.service, it.edits[-1], changed
+        svc, last, changed = asyncio.run(go())
+        for pl in ("Chill", "Gym Mix", "Chi"):
+            self.assertEqual(self._names(pl).count("Brand New.m4a"), 1, pl)
+        self.assertEqual(self._names("Chi"), ["Brand New.m4a"])
+        self.assertIn("3 playlists updated", last["content"])
+        self.assertEqual(last["embed"].fields[-1].value.count("✅ Added to"), 3)
+        self.assertEqual(changed, [["Chi", "Chill", "Gym Mix"]])         # Jellyfin re-reads all three
+        self.assertEqual(svc.undo(svc.last_batch()["id"]), [])           # one undo for everything
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_only_playlists_missing_the_song_change(self):
+        svc = self._svc()
+        self.fake_videos = {"AAAAAAAAAAA": {"title": "Brand New", "artist": "New Band"}}
+        url = "https://www.youtube.com/watch?v=AAAAAAAAAAA"
+        svc.apply(svc.prepare(url, svc.find_playlist("Chill")[0]).id)
+        chill = self._names("Chill")
+        prop = svc.prepare(url, [svc.find_playlist("Chill")[0], svc.find_playlist("Gym Mix")[0]])
+        self.assertIn("Everything is already in **Chill**", svc.playlist_effect(prop))
+        svc.apply(prop.id)
+        self.assertEqual(self._names("Chill"), chill)
+        self.assertIn("Brand New.m4a", self._names("Gym Mix"))
+
+    def test_typed_names_separated_by_commas(self):
+        svc = MusicService(self.root)
+        refs, close, notes = svc.resolve_playlists("chill, Gym Mix,Brand New List, CHILL")
+        self.assertEqual([(r.name, r.path is None) for r in refs],
+                         [("Chill", False), ("Gym Mix", False), ("Brand New List", True)])
+        self.assertEqual((close, len(notes)), ([], 1))
+        svc.create_playlist("Rock, Paper")                                # a comma in the name itself
+        self.assertEqual([r.name for r in svc.resolve_playlists("rock, paper")[0]], ["Rock, Paper"])
+        self.assertEqual(svc.resolve_playlists(""), ([], [], []))
+
+
 class PlaylistOrderTests(unittest.TestCase):
     """A YouTube playlist becomes a Tarab playlist in the same order, songs you already had included."""
     setUp = ServiceTests.setUp

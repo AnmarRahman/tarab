@@ -41,6 +41,11 @@ class PlaylistRef:
     path: str | None       # None: a new playlist, created on apply
     count: int = 0
 
+    @property
+    def key(self) -> str:
+        """Identifies the playlist: its file, or the name of one that doesn't exist yet."""
+        return norm_path(self.path) if self.path else "new:" + self.name.casefold()
+
 
 @dataclass
 class Proposal:
@@ -48,7 +53,7 @@ class Proposal:
     link: dl.Link
     title: str
     staging: str
-    playlist: PlaylistRef | None
+    playlists: list[PlaylistRef] = field(default_factory=list)   # where the songs go (empty: library only)
     items: list[ImportItem] = field(default_factory=list)     # downloaded files and what to do
     have: list[tuple[str, str]] = field(default_factory=list)  # (video title, library path) not downloaded
     failed: list[str] = field(default_factory=list)
@@ -58,6 +63,15 @@ class Proposal:
     item_ids: dict[str, str] = field(default_factory=dict)      # norm(downloaded file) -> video id
     created: float = field(default_factory=time.time)
     done: bool = False
+
+    @property
+    def playlist(self) -> PlaylistRef | None:
+        """The (first) chosen playlist; setting it replaces the whole choice."""
+        return self.playlists[0] if self.playlists else None
+
+    @playlist.setter
+    def playlist(self, ref: PlaylistRef | None) -> None:
+        self.playlists = [ref] if ref else []
 
     def final_paths(self) -> list[str]:
         """Where each song ends up, in the order of the YouTube playlist (songs you already had included)."""
@@ -147,6 +161,28 @@ class MusicService:
             return close[0], []
         return None, close
 
+    def resolve_playlists(self, text: str) -> tuple[list[PlaylistRef], list[PlaylistRef], list[str]]:
+        """Playlists typed as text, several separated by commas: (chosen, close matches to pick from, notes).
+        A name that contains a comma itself still works when a playlist is called exactly that."""
+        text = (text or "").strip()
+        if not text:
+            return [], [], []
+        whole = [p for p in self.playlists() if p.name.casefold() == text.casefold()]
+        names = [text] if whole else [n.strip() for n in text.split(",") if n.strip()]
+        refs, close, notes = [], [], []
+        for name in names:
+            ref, near = self.find_playlist(name)
+            if not ref and near:
+                close += [p for p in near if p.key not in {c.key for c in close}]
+                notes.append(f"Several playlists match “{name}”: pick below.")
+                continue
+            if not ref:
+                ref = self.new_playlist_ref(name)
+                notes.append(f"No playlist called “{ref.name}” yet: pressing Add creates it.")
+            if ref.key not in {r.key for r in refs}:
+                refs.append(ref)
+        return refs, close, notes
+
     def new_playlist_ref(self, name: str) -> PlaylistRef:
         return PlaylistRef(safe_name(name.strip(), 100, "Playlist"), None, 0)
 
@@ -184,7 +220,8 @@ class MusicService:
         return n
 
     # ------------------------------------------------------------- prepare
-    def prepare(self, text: str, playlist: PlaylistRef | None, progress: Progress | None = None) -> Proposal:
+    def prepare(self, text: str, playlist: PlaylistRef | list[PlaylistRef] | None,
+                progress: Progress | None = None) -> Proposal:
         link = dl.parse_link(text)
         if not link:
             raise dl.DownloadError("That isn't a YouTube or YouTube Music link.")
@@ -205,7 +242,8 @@ class MusicService:
         pid = _dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
         staging = os.path.join(self.staging_root(), pid)
         ensure_app_dir(self.root)
-        prop = Proposal(pid, link, pr.title, staging, playlist, skipped_over_limit=pr.truncated)
+        chosen = list(playlist) if isinstance(playlist, list) else [playlist] if playlist else []
+        prop = Proposal(pid, link, pr.title, staging, chosen, skipped_over_limit=pr.truncated)
         prop.order = [e.id for e in pr.entries]
         todo = []
         for e in pr.entries:
@@ -288,23 +326,26 @@ class MusicService:
             ref, _ = self.find_playlist(pl.name)
             return jid, ref or PlaylistRef(pl.name, None, 0)
 
-    def playlist_effect(self, prop: Proposal) -> str:
-        if not prop.playlist:
+    def playlist_effect(self, prop: Proposal, limit: int = 12) -> str:
+        if not prop.playlists:
             return "No playlist chosen: the songs only go into the library."
-        new = self._new_entries(prop)
-        pl = prop.playlist
-        if pl.path is None:
-            return f"A **new playlist “{pl.name}”** is created with {len(new)} song(s)."
-        if not new:
-            return f"Everything is already in **{pl.name}**; the playlist doesn't change."
-        return f"**{len(new)}** song(s) are added to the end of **{pl.name}** ({pl.count} songs now)."
+        lines = []
+        for pl in prop.playlists[:limit]:
+            new = len(self._new_entries(prop, pl))
+            if pl.path is None:
+                lines.append(f"A **new playlist “{pl.name}”** is created with {new} song(s).")
+            elif not new:
+                lines.append(f"Everything is already in **{pl.name}**; that playlist doesn't change.")
+            else:
+                lines.append(f"**{new}** song(s) are added to the end of **{pl.name}** ({pl.count} songs now).")
+        if len(prop.playlists) > limit:
+            lines.append(f"…and {len(prop.playlists) - limit} more playlist(s).")
+        return "\n".join(lines)
 
-    def _new_entries(self, prop: Proposal) -> list[str]:
-        if not prop.playlist:
-            return []
+    def _new_entries(self, prop: Proposal, pl: PlaylistRef) -> list[str]:
         have = set()
-        if prop.playlist.path and os.path.exists(prop.playlist.path):
-            have = {norm_path(e.path) for e in read_playlist(prop.playlist.path).entries}
+        if pl.path and os.path.exists(long_path(pl.path)):
+            have = {norm_path(e.path) for e in read_playlist(pl.path).entries}
         return [p for p in prop.final_paths() if norm_path(p) not in have]
 
     # ------------------------------------------------------------- apply / cancel
@@ -318,24 +359,32 @@ class MusicService:
                 return None
             return t.duration, (f"{t.display_artist} - {t.title}" if t.display_artist else t.title)
 
-        if prop.playlist:
-            if prop.playlist.path:
-                if not os.path.exists(prop.playlist.path):
-                    raise dl.DownloadError(f"The playlist “{prop.playlist.name}” no longer exists.")
-                pl = load_editable(prop.playlist.path)
-            else:
-                existing, _ = self.find_playlist(prop.playlist.name)
-                if existing and existing.path:   # created meanwhile: add to it
-                    prop.playlist = existing
-                    pl = load_editable(existing.path)
+        if prop.playlists:
+            edited: list[EditablePlaylist] = []
+            chosen: list[PlaylistRef] = []
+            for ref in prop.playlists:
+                if ref.path is None:   # created meanwhile? then add to it (same name only, not a similar one)
+                    ref = next((p for p in self.playlists() if p.name.casefold() == ref.name.casefold()), ref)
+                if ref.key in {c.key for c in chosen}:
+                    continue
+                chosen.append(ref)
+                if ref.path is None:
+                    pl = EditablePlaylist(name=ref.name, path=None, original_name=ref.name)
+                elif os.path.exists(long_path(ref.path)):
+                    pl = load_editable(ref.path)
                 else:
-                    pl = EditablePlaylist(name=prop.playlist.name, path=None, original_name=prop.playlist.name)
-            have = {norm_path(p) for p in pl.entries}
-            for p in prop.final_paths():
-                if norm_path(p) not in have:
-                    pl.entries.append(p); have.add(norm_path(p))
-            plan = plan_playlist_changes(self.root, [pl], self.playlists_dir, info, imports=prop.items)
-            plan.title = f"Discord: add {prop.title[:60]} to {pl.name}"
+                    raise dl.DownloadError(f"The playlist “{ref.name}” no longer exists.")
+                have = {norm_path(p) for p in pl.entries}
+                for p in prop.final_paths():
+                    if norm_path(p) not in have:
+                        pl.entries.append(p); have.add(norm_path(p))
+                edited.append(pl)
+            prop.playlists = chosen
+            plan = plan_playlist_changes(self.root, edited, self.playlists_dir, info, imports=prop.items)
+            if plan.warnings:   # one of the playlists would be left out: don't do half of it
+                raise dl.DownloadError(" ".join(plan.warnings))
+            names = ", ".join(pl.name for pl in edited)
+            plan.title = f"Discord: add {prop.title[:60]} to {names[:120]}"
         else:   # library only
             plan = Plan(title=f"Discord: add {prop.title[:60]} to the library", root=self.root)
             for it in prop.items:
