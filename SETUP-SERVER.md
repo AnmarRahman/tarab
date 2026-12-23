@@ -123,6 +123,9 @@ Other commands:
 - **Covers in Jellyfin:** with a Jellyfin API key saved, Tarab sends the covers to Jellyfin after each scan it
   starts and when the bot starts. A playlist that is really an album (nearly all songs have the same art)
   gets that art as one picture instead of Jellyfin's four tiles, unless you gave it a cover.
+- `/rename playlist:… new_name:…` renames a playlist everywhere: its file, its cover, Tarab and, after the next
+  scan, Jellyfin. (A name changed in Jellyfin itself stays in Jellyfin only.) Jellyfin sees a renamed
+  playlist as a new one, so download it or mark it as a favourite again in your music app.
 - `/undo` reverses the bot's last change.
 - `/status` shows whether everything is set up.
 - `/update` updates Tarab itself (from GitHub) and yt-dlp, then restarts the bot. Try this first

@@ -789,6 +789,61 @@ class CoverTests(unittest.TestCase):
         asyncio.run(go())
 
 
+class RenameTests(unittest.TestCase):
+    """/rename: the file and its cover get the new name, the songs stay, /undo brings the old name back."""
+    setUp = ServiceTests.setUp
+    tearDown = ServiceTests.tearDown
+
+    def test_rename_command_and_undo(self):
+        from types import SimpleNamespace as NS
+        from musiclib import bot as botmod
+        root, folder = self.root, os.path.join(self.root, "Playlists")
+        with open(os.path.join(folder, "Gym Mix-poster.png"), "wb") as f:
+            f.write(picture(10, 10))
+        before = snapshot(root)
+        old = [e.path for e in read_playlist(os.path.join(folder, "Gym Mix.m3u8")).entries]
+        taken = next(f[:-5] for f in os.listdir(folder) if f.endswith(".m3u8") and f != "Gym Mix.m3u8")
+
+        async def go():
+            b = botmod.MusicBot({"library_root": root, "owner_id": 1, "channel_id": 2}, True)
+            b.service = MusicService(root)
+            changed, said = [], []
+
+            async def after(playlists=None):
+                changed.append(playlists)
+                return ""
+
+            async def send(content=None, **k):
+                said.append(content)
+
+            async def defer():
+                pass
+            b.jellyfin_after_change = after
+            inter = NS(user=NS(id=1), channel_id=2, response=NS(defer=defer, send_message=send), followup=NS(send=send))
+            cmd = b.tree.get_command("rename").callback
+            for who, name, text in (("Gym", "X", "No playlist called"), ("Gym Mix", "  ", "Give the playlist a name"),
+                                    ("Gym Mix", "Gym Mix", "already called"), ("Gym Mix", "GYM mix", "capital letters"),
+                                    ("Gym Mix", taken.upper(), "already have")):
+                await cmd(inter, who, name)
+                self.assertIn(text, said[-1])
+            self.assertEqual(snapshot(root), before)
+            await cmd(inter, "gym mix", "تمرين: Gym?")
+            new = b.service.playlists()
+            names = {p.name for p in new}
+            self.assertNotIn("Gym Mix", names)
+            name = next(n for n in names if n.startswith("تمرين"))
+            self.assertIn(f"to **{name}**", said[-1])
+            self.assertEqual(changed, [[name]])
+            self.assertTrue(os.path.exists(os.path.join(folder, name + "-poster.png")))
+            self.assertFalse(os.path.exists(os.path.join(folder, "Gym Mix-poster.png")))
+            self.assertEqual([e.path for e in read_playlist(os.path.join(folder, name + ".m3u8")).entries], old)
+            self.assertEqual(b.service.undo(b.service.last_batch()["id"]), [])
+            self.assertEqual(snapshot(root), before)
+            self.assertIsNotNone(b.service.exact_playlist("Gym Mix"))
+            await b.close()
+        asyncio.run(go())
+
+
 class JellyfinCoverTests(unittest.TestCase):
     """Covers are sent to Jellyfin, after it has re-read the playlists (which makes it draw a collage)."""
 
@@ -1296,7 +1351,7 @@ class BotWiringTests(unittest.TestCase):
                     await b.close()
                     return names, why
                 names, why = asyncio.run(build())
-                self.assertEqual(names, ["add", "cover", "link", "newplaylist", "playlists", "remove", "scan", "search", "show", "status", "undo", "update"])
+                self.assertEqual(names, ["add", "cover", "link", "newplaylist", "playlists", "remove", "rename", "scan", "search", "show", "status", "undo", "update"])
                 self.assertIn("owner", why[0])
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

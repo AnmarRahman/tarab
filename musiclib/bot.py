@@ -985,6 +985,11 @@ def register_commands(bot: MusicBot):
                                               value=prefix + last.strip()))
         return out[:25]
 
+    async def existing_playlist_autocomplete(interaction: discord.Interaction, current: str):
+        cur = current.strip().casefold()
+        return [app_commands.Choice(name=f"{p.name} ({p.count})"[:100], value=p.name[:100])
+                for p in bot.service.playlists() if not cur or cur in p.name.casefold()][:25]
+
     async def deny(interaction: discord.Interaction) -> bool:
         why = bot.allowed(interaction.user.id, interaction.channel_id)
         if why:
@@ -1003,7 +1008,7 @@ def register_commands(bot: MusicBot):
             "line, `song > playlist` to say where each goes), or paste a YouTube or YouTube "
             "Music link (a song or a whole playlist, optionally followed by a playlist name). Or use `/search` "
             "and `/add`. Also: `/newplaylist`, "
-            "`/remove`, `/playlists`, `/show`, `/cover`, `/scan`, `/undo`, `/update`. Send a picture with a "
+            "`/remove`, `/playlists`, `/show`, `/cover`, `/rename`, `/scan`, `/undo`, `/update`. Send a picture with a "
             "playlist's name to make it that playlist's cover.")
 
     @tree.command(name="add", description="Download a YouTube / YouTube Music song or playlist into your library")
@@ -1034,6 +1039,30 @@ def register_commands(bot: MusicBot):
         note = await bot.jellyfin_after_change()
         await interaction.followup.send(f"➕ Created the playlist **{ref.name}** (empty). Add songs with "
                                         f"`/add` and pick it, or paste a link followed by `{ref.name}`.{note}")
+
+    @tree.command(name="rename", description="Rename a playlist (its songs and cover stay)")
+    @app_commands.describe(playlist="The playlist", new_name="Its new name")
+    @app_commands.autocomplete(playlist=existing_playlist_autocomplete)
+    async def rename_cmd(interaction: discord.Interaction, playlist: str, new_name: str):
+        if await deny(interaction):
+            return
+        ref = bot.service.exact_playlist(playlist)
+        if not ref:
+            return await interaction.response.send_message(
+                f"No playlist called “{playlist[:200]}”. Pick one from the list while typing.", ephemeral=True)
+        await interaction.response.defer()
+        try:
+            async with bot.job_lock:
+                _, new = await asyncio.to_thread(bot.service.rename_playlist, ref, new_name)
+        except (dl.DownloadError, LibraryBusy) as e:
+            return await interaction.followup.send(f"⚠️ {e}")
+        except Exception as e:
+            log.exception("renaming a playlist failed")
+            return await interaction.followup.send(f"⚠️ Not renamed: {str(e)[:500]}")
+        note = await bot.jellyfin_after_change([new.name])
+        await interaction.followup.send(
+            f"✏️ Renamed **{ref.name}** to **{new.name}**. `/undo` changes it back.\nJellyfin sees it as a new "
+            f"playlist: if you downloaded it in Finamp or marked it as a favourite, do that again.{note}")
 
     async def library_autocomplete(interaction: discord.Interaction, current: str):
         out = [app_commands.Choice(name="All libraries", value="__all__")]
@@ -1131,11 +1160,6 @@ def register_commands(bot: MusicBot):
         hits = await asyncio.to_thread(bot.service.search_songs, current, ref, 25)
         from .service import song_key
         return [app_commands.Choice(name=label[:100], value=song_key(p)) for label, p in hits]
-
-    async def existing_playlist_autocomplete(interaction: discord.Interaction, current: str):
-        cur = current.strip().casefold()
-        return [app_commands.Choice(name=f"{p.name} ({p.count})"[:100], value=p.name[:100])
-                for p in bot.service.playlists() if not cur or cur in p.name.casefold()][:25]
 
     @tree.command(name="remove", description="Remove a song from a playlist, or from your whole library")
     @app_commands.describe(
