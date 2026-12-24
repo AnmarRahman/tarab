@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import os
 import sys
 import threading
 import time
@@ -16,7 +17,7 @@ from collections import OrderedDict
 from PySide6.QtCore import QBuffer, QCoreApplication, QObject, Qt, Signal
 from PySide6.QtGui import QImage, QPixmap, QPixmapCache
 
-from .util import norm_path
+from .util import long_path, norm_path
 
 SIZE = 300
 MAX_THUMBS = 300        # row-sized pictures ready to draw
@@ -55,9 +56,31 @@ def _shrink(data: bytes) -> bytes | None:
         return None
     if min(img.width(), img.height()) > SIZE:
         img = img.scaled(SIZE, SIZE, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+    return to_jpeg(img) or None
+
+
+_FILES: dict[str, tuple[tuple, bytes | None]] = {}      # cover picture file -> (size and date, small JPEG)
+
+
+def file_jpeg(path: str) -> bytes | None:
+    """A cover picture file as a small JPEG; only read again when the file changed."""
+    try:
+        st = os.stat(long_path(path))
+        sig = (st.st_size, st.st_mtime_ns)
+        old = _FILES.get(path)
+        if old is None or old[0] != sig:
+            with open(long_path(path), "rb") as f:
+                old = _FILES[path] = (sig, _shrink(f.read()))
+        return old[1]
+    except OSError:
+        return None
+
+
+def to_jpeg(img: QImage) -> bytes:
     buf = QBuffer()
     buf.open(QBuffer.WriteOnly)
-    return bytes(buf.data()) if img.save(buf, "JPG", 90) else None
+    img.save(buf, "JPG", 90)
+    return bytes(buf.data())
 
 
 def song_art(path: str) -> QImage | None:

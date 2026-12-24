@@ -1475,6 +1475,29 @@ class ArtTests(unittest.TestCase):
             self.art.LOADER.resume()
         self.spin(lambda: len(self.reads) == 2)
 
+    def test_playlist_cover_is_read_once_until_it_changes(self):
+        from musiclib import gui_shell
+        from musiclib.playlists import EditablePlaylist
+        tmp = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, tmp, True)
+        cover = os.path.join(tmp, "عربي-poster.png")
+        with open(cover, "wb") as f:
+            f.write(self.pic)
+
+        def playlist():
+            return EditablePlaylist(name="عربي", path=os.path.join(tmp, "عربي.m3u8"), entries=["x/none.mp3"])
+        pl = playlist()
+        first = gui_shell.playlist_jpeg(pl)
+        self.assertTrue(first)
+        with mock.patch.object(EditablePlaylist, "cover_path", side_effect=AssertionError("looked again")):
+            self.assertIs(gui_shell.playlist_jpeg(pl), first)
+        with mock.patch.object(self.art, "_shrink", side_effect=AssertionError("read again")):
+            self.assertIs(gui_shell.playlist_jpeg(playlist()), first)      # after a rescan: same file
+        from PySide6.QtGui import QColor, QImage
+        img = QImage(400, 400, QImage.Format_RGB32); img.fill(QColor("#ff0000")); img.save(cover)
+        self.assertNotEqual(gui_shell.playlist_jpeg(playlist()), first)    # a new picture (e.g. from Discord)
+        pl.remove_cover = True
+        self.assertIsNone(gui_shell.playlist_jpeg(pl))
+
 
 if __name__ == "__main__":
     unittest.main()

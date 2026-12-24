@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from .art import art_key, song_art
+from .art import art_key, file_jpeg, song_art, to_jpeg
 from .flowlayout import FlowLayout
 from .smooth import SmoothScroll
 from .util import fmt_duration, human_size, long_path, norm_path
@@ -233,17 +233,33 @@ def mosaic(paths: list[str], size: int = 300, scan_limit: int = 60) -> QImage | 
     return out
 
 
-def playlist_image(pl) -> QImage | None:
-    """The playlist's own cover picture if it has one, else a mosaic of its songs' album art."""
-    if getattr(pl, "new_cover", None):
-        return QImage.fromData(pl.new_cover[0])
-    if not getattr(pl, "remove_cover", False):
+def playlist_jpeg(pl) -> bytes | None:
+    """The playlist's own cover picture if it has one, else a mosaic of its songs' album art. Worked out once
+    per playlist: looking for covers on another PC takes a while."""
+    state = (pl.new_cover, pl.remove_cover, pl.entries[:60])
+    kept = getattr(pl, "_picture", None)
+    if kept and kept[0] == state:
+        return kept[1]
+    data = None
+    if pl.new_cover:
+        data = to_jpeg(QImage.fromData(pl.new_cover[0])) or None
+    elif not pl.remove_cover:
         c = pl.cover_path()
-        if c:
-            img = QImage(long_path(c))
-            if not img.isNull():
-                return img
-    return mosaic(list(pl.entries))
+        data = file_jpeg(c) if c else None
+    if data is None:
+        img = mosaic(pl.entries)
+        data = to_jpeg(img) if img is not None else None
+    pl._picture = (state, data)
+    return data
+
+
+def playlist_image(pl) -> QImage | None:
+    data = playlist_jpeg(pl)
+    return QImage.fromData(data) if data else None
+
+
+def _tiles_sig(playlists) -> list:
+    return [(p.name, len(p.entries), playlist_jpeg(p)) for p in playlists]
 
 
 def card(title: str | None = None) -> tuple[QFrame, QVBoxLayout]:
@@ -284,10 +300,13 @@ def play(path: str):
 # ====================================================================== sidebar
 class Sidebar(QWidget):
     def fill_library(self, playlists):
+        playlists = [p for p in playlists if not p.deleted]
+        sig = _tiles_sig(playlists)
+        if sig == getattr(self, "_shown", None):
+            return              # nothing changed
+        self._shown = sig
         self.library.clear()
         for pl in playlists:
-            if pl.deleted:
-                continue
             n = len(pl.entries)
             it = QListWidgetItem(QIcon(cover_pixmap(pl.name, 84, playlist_image(pl), radius=8)),
                                  f"{pl.name}\nPlaylist · {n} song{'s' if n != 1 else ''}")
@@ -365,8 +384,12 @@ class PlaylistGrid(QListWidget):
         self.itemClicked.connect(lambda it: self.on_open(it.data(Qt.UserRole)))
 
     def fill(self, playlists, limit: int | None = None):
+        shown = [p for p in playlists if not p.deleted][:limit]
+        sig = _tiles_sig(shown)
+        if sig == getattr(self, "_shown", None):
+            return              # nothing changed: keep the tiles (and where you scrolled to)
+        self._shown = sig
         self.clear()
-        shown = [p for p in playlists if not p.deleted][:limit] if limit else [p for p in playlists if not p.deleted]
         for pl in shown:
             n = len(pl.entries)
             it = QListWidgetItem(QIcon(cover_pixmap(pl.name, self.tile, playlist_image(pl))),
@@ -440,7 +463,7 @@ class HomePage(QWidget):
             self.sub.setText("Open your music folder in Settings to get started.")
             for k in self.stat_labels.values():
                 k.setText("–")
-            self.grid.clear(); self.recent.clear(); self.notice.setText("")
+            self.grid.fill([]); self.recent.clear(); self.notice.setText("")
             return
         self.sub.setText(lib.root)
         tracks = list(lib.tracks.values())

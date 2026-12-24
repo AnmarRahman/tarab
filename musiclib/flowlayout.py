@@ -78,17 +78,25 @@ class FlowLayout(QLayout):
         m = self.contentsMargins()
         r = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
         x, y, line_h = r.x(), r.y(), 0
+        line = []
+
+        def place():                    # the things in a row share its middle, whatever their height
+            for it, ix, w_, h_ in line:
+                if not test:
+                    it.setGeometry(QRect(QPoint(ix, y + (line_h - h_) // 2), QSize(w_, h_)))
+            line.clear()
         for item in self._visible():
             hint = item.sizeHint()
             w = min(hint.width(), max(r.width(), 1))
             nx = x + w + self._spacing
             if nx - self._spacing > r.right() + 1 and line_h > 0:
+                place()
                 x = r.x()
                 y = y + line_h + self._spacing
                 nx = x + w + self._spacing
                 line_h = 0
-            if not test:
-                item.setGeometry(QRect(QPoint(x, y), QSize(w, hint.height())))
+            line.append((item, x, w, hint.height()))
             x = nx
             line_h = max(line_h, hint.height())
+        place()
         return y + line_h - rect.y() + m.bottom()

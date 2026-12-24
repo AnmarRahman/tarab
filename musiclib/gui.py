@@ -1498,7 +1498,7 @@ class MainWindow(QMainWindow):
 
     # mini player --------------------------------------------------------------
     def enter_mini(self):
-        """Put the big window away, with its lists and pictures, and show the small player."""
+        """Put the big window away and show the small player. The lists stay built, so coming back is instant."""
         from PySide6.QtCore import QTimer
         from .miniplayer import MiniPlayer
         if self.in_mini or QApplication.activeModalWidget():
@@ -1508,25 +1508,16 @@ class MainWindow(QMainWindow):
             self.mini = MiniPlayer(self)
         self.mini.open()            # before hiding this one: Qt quits when no window is left
         self.hide()
-        self._list_pos = self.playlists.songs.verticalScrollBar().value()
-        home, songs, pls = (self.pages[k] for k in ("home", "songs", "playlists"))
-        for w in (home.grid, home.recent, songs.table, pls.grid, self.sidebar.library, self.playlists.songs):
-            w.clear()
         QTimer.singleShot(1000, self._slim)
 
     def leave_mini(self):
         if not self.in_mini:
             return
         self.in_mini = False
-        self.sidebar.fill_library(self.playlists.playlists)
-        self.playlists._show()
-        page = self.stack.currentWidget()
-        if hasattr(page, "refresh"):
-            page.refresh()
         self.show(); self.raise_(); self.activateWindow()
-        self.playlists.songs.verticalScrollBar().setValue(self._list_pos)
         self.mini.hide()
-        self._check_outside_changes()
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(1000, self._check_outside_changes)
 
     def close_from_mini(self):
         self.close()
