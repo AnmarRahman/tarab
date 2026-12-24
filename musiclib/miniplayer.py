@@ -6,7 +6,7 @@ from PySide6.QtGui import QColor, QGuiApplication, QKeySequence, QPainter, QPain
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QPushButton, QVBoxLayout, QWidget
 
 from .art import song_art
-from .player import _icon, _Seek
+from .player import REPEAT, _icon, _Seek
 
 ART = 76
 
@@ -160,6 +160,12 @@ class MiniPlayer(QWidget):
 
     def contextMenuEvent(self, e):                                  # noqa: N802
         m = QMenu(self)
+        a = m.addAction("Shuffle"); a.setCheckable(True); a.setChecked(self.bar.shuffle)
+        a.triggered.connect(self.bar._toggle_shuffle)
+        for mode, text in REPEAT.items():
+            a = m.addAction(text); a.setCheckable(True); a.setChecked(self.bar.repeat == mode)
+            a.triggered.connect(lambda _=False, x=mode: self.bar.set_repeat(x))
+        m.addSeparator()
         a = m.addAction("Keep on top of other windows"); a.setCheckable(True); a.setChecked(self.on_top)
         a.toggled.connect(self.set_on_top)
         m.addAction("Back to the full window", self.main.leave_mini)

@@ -51,6 +51,19 @@ def _icon(kind: str, color: str = "#b3b3b3", size: int = 64) -> QIcon:
         p.setPen(QColor(0, 0, 0, 0)); p.setBrush(QColor(color))
         for y in (20, 44):
             p.drawPolygon(QPolygonF([QPointF(48 * u, (y - 7) * u), QPointF(56 * u, y * u), QPointF(48 * u, (y + 7) * u)]))
+    elif kind in ("repeat", "repeat1"):
+        from PySide6.QtGui import QPen
+        p.setPen(QPen(QColor(color), 5 * u)); p.setBrush(Qt.NoBrush)
+        path = QPainterPath(); path.moveTo(10 * u, 34 * u); path.lineTo(10 * u, 28 * u)
+        path.quadTo(10 * u, 18 * u, 20 * u, 18 * u); path.lineTo(46 * u, 18 * u); p.drawPath(path)
+        path = QPainterPath(); path.moveTo(54 * u, 30 * u); path.lineTo(54 * u, 36 * u)
+        path.quadTo(54 * u, 46 * u, 44 * u, 46 * u); path.lineTo(18 * u, 46 * u); p.drawPath(path)
+        p.setPen(Qt.NoPen); p.setBrush(QColor(color))
+        p.drawPolygon(QPolygonF([QPointF(44 * u, 9 * u), QPointF(54 * u, 18 * u), QPointF(44 * u, 27 * u)]))
+        p.drawPolygon(QPolygonF([QPointF(20 * u, 37 * u), QPointF(10 * u, 46 * u), QPointF(20 * u, 55 * u)]))
+        if kind == "repeat1":
+            p.drawPolygon(QPolygonF([QPointF(x * u, y * u) for x, y in
+                                     ((31, 24), (35, 24), (35, 40), (30.5, 40), (30.5, 29.5), (27, 31), (27, 27))]))
     elif kind in ("back", "plus", "down", "mini", "full"):
         from PySide6.QtGui import QPen
         p.setPen(QPen(QColor(color), 6 * u, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)); p.setBrush(Qt.NoBrush)
@@ -90,6 +103,9 @@ class _Seek(QSlider):
             self.setValue(int(v))
             self.sliderMoved.emit(int(v))
         super().mousePressEvent(e)
+
+
+REPEAT = {"off": "Repeat: off", "all": "Repeat: the whole list", "one": "Repeat: this song"}
 
 
 class NowPlayingBar(QWidget):
@@ -135,7 +151,11 @@ class NowPlayingBar(QWidget):
         self.play_btn = self._btn("play", "Play / pause (space)", self.toggle, 40)
         self.play_btn.setObjectName("playbtn")
         self.next_btn = self._btn("next", "Next", self.next, 34)
-        for b in (self.shuffle_btn, self.prev_btn, self.play_btn, self.next_btn):
+        self.repeat = main.settings.value("repeat", "off")
+        if self.repeat not in REPEAT:
+            self.repeat = "off"
+        self.repeat_btn = self._btn("repeat", "", self._next_repeat, 34)
+        for b in (self.shuffle_btn, self.prev_btn, self.play_btn, self.next_btn, self.repeat_btn):
             ctr.addWidget(b)
         ctr.addStretch(1)
         mid.addLayout(ctr)
@@ -230,6 +250,8 @@ class NowPlayingBar(QWidget):
             self.index = random.choice(choices)
         elif self.index + 1 < len(self.queue):
             self.index += 1
+        elif self.repeat != "off":
+            self.index = 0
         else:
             self.player.stop()
             return
@@ -316,7 +338,10 @@ class NowPlayingBar(QWidget):
             self.player.setPosition(self._pending_start)
             self._pending_start = 0
         if st == QMediaPlayer.EndOfMedia:
-            self.next()
+            if self.repeat == "one":
+                self._load()
+            else:
+                self.next()
 
     def _error(self, *_):
         if self.player.error() != QMediaPlayer.NoError:
@@ -351,11 +376,24 @@ class NowPlayingBar(QWidget):
         self.shuffle = not self.shuffle
         self._sync_buttons()
 
+    def _next_repeat(self):
+        """off -> the whole list -> this song -> off"""
+        order = list(REPEAT)
+        self.set_repeat(order[(order.index(self.repeat) + 1) % len(order)])
+
+    def set_repeat(self, mode: str):
+        self.repeat = mode
+        self.main.settings.setValue("repeat", mode)
+        self._sync_buttons()
+
     def _sync_buttons(self):
         playing = bool(self.player) and self.player.playbackState() == QMediaPlayer.PlayingState
         self.play_btn.setIcon(_icon("pause" if playing else "play", "#000000"))
         self.shuffle_btn.setIcon(_icon("shuffle", "#1DB954" if self.shuffle else "#b3b3b3"))
-        for b in (self.prev_btn, self.next_btn, self.play_btn, self.shuffle_btn):
+        self.repeat_btn.setIcon(_icon("repeat1" if self.repeat == "one" else "repeat",
+                                      "#b3b3b3" if self.repeat == "off" else "#1DB954"))
+        self.repeat_btn.setToolTip(REPEAT[self.repeat])
+        for b in (self.prev_btn, self.next_btn, self.play_btn, self.shuffle_btn, self.repeat_btn):
             b.setEnabled(bool(self.player))
 
 
