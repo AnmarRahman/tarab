@@ -11,7 +11,7 @@ import random
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget
 
-from PySide6.QtCore import QPointF, QSize
+from PySide6.QtCore import QPointF, QRectF, QSize
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap, QPolygonF
 
 from .util import norm_path
@@ -51,6 +51,26 @@ def _icon(kind: str, color: str = "#b3b3b3", size: int = 64) -> QIcon:
         p.setPen(QColor(0, 0, 0, 0)); p.setBrush(QColor(color))
         for y in (20, 44):
             p.drawPolygon(QPolygonF([QPointF(48 * u, (y - 7) * u), QPointF(56 * u, y * u), QPointF(48 * u, (y + 7) * u)]))
+    elif kind in ("back", "plus", "down", "mini", "full"):
+        from PySide6.QtGui import QPen
+        p.setPen(QPen(QColor(color), 6 * u, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)); p.setBrush(Qt.NoBrush)
+
+        def line(*pts):
+            p.drawPolyline(QPolygonF([QPointF(x * u, y * u) for x, y in pts]))
+        if kind == "back":
+            line((40, 14), (22, 32), (40, 50))
+        elif kind == "plus":
+            line((32, 12), (32, 52)); line((12, 32), (52, 32))
+        elif kind == "down":
+            line((32, 12), (32, 50)); line((16, 35), (32, 51), (48, 35))
+        else:       # a window, with a small one in its corner (mini) or an arrow out of it (full)
+            p.setPen(QPen(QColor(color), 5 * u, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            if kind == "mini":
+                line((26, 48), (10, 48), (10, 14), (54, 14), (54, 26))
+                p.setBrush(QColor(color)); p.drawRoundedRect(QRectF(36 * u, 36 * u, 18 * u, 12 * u), u, u)
+            else:
+                line((36, 12), (52, 12), (52, 28)); line((52, 12), (36, 28))
+                line((28, 52), (12, 52), (12, 36)); line((12, 52), (28, 36))
     p.end()
     return QIcon(pm)
 
@@ -74,6 +94,7 @@ class _Seek(QSlider):
 
 class NowPlayingBar(QWidget):
     track_changed = Signal(str)
+    changed = Signal()              # another song, or playing/paused
 
     def __init__(self, main):
         super().__init__()
@@ -100,6 +121,7 @@ class NowPlayingBar(QWidget):
         self.where = QLabel(""); self.where.setStyleSheet("color:#7a7a7a; font-size:8pt")
         for w in (self.title, self.artist, self.where):
             w.setMaximumWidth(290); w.setMinimumWidth(10)
+            w.setAlignment(Qt.AlignLeft | Qt.AlignVCenter | Qt.AlignAbsolute)      # Arabic titles too
             tv.addWidget(w)
         tv.addStretch(1)
         left.addLayout(tv)
@@ -132,7 +154,10 @@ class NowPlayingBar(QWidget):
         right.addWidget(QLabel("🔈"))
         self.vol = QSlider(Qt.Horizontal); self.vol.setRange(0, 100); self.vol.setFixedWidth(80)
         right.addWidget(self.vol)
-        rw = QWidget(); rw.setLayout(right); rw.setFixedWidth(120)
+        rw = QWidget(); rw.setLayout(right); rw.setFixedWidth(160)
+        self.mini_btn = self._btn("mini", "Mini player: a small window that uses less memory (Ctrl+M)",
+                                  main.enter_mini, 32)
+        right.addWidget(self.mini_btn)
         lay.addWidget(rw)
 
         self.player = None
@@ -161,6 +186,10 @@ class NowPlayingBar(QWidget):
         return b
 
     # ------------------------------------------------------------------ public
+    @property
+    def is_playing(self) -> bool:
+        return bool(self.player) and self.player.playbackState() == QMediaPlayer.PlayingState
+
     @property
     def current(self) -> str | None:
         return self.queue[self.index] if 0 <= self.index < len(self.queue) else None
@@ -237,6 +266,7 @@ class NowPlayingBar(QWidget):
             self.queue, self.index = [], -1
             self.title.setText("Nothing playing"); self.artist.setText(""); self.where.setText("")
             self.art.clear(); self.seek.setRange(0, 0); self.t_now.setText("0:00"); self.t_all.setText("0:00")
+            self.changed.emit()
             return
         self._restore(path, pos, playing)
 
@@ -272,14 +302,14 @@ class NowPlayingBar(QWidget):
         self.title.setText(_elide(title, 40)); self.title.setToolTip(path)
         self.artist.setText(_elide(t.display_artist if t else "", 48))
         self.where.setText(_elide(self.context, 52))
-        from .gui_shell import song_art
-        from PySide6.QtGui import QPixmap
+        from .art import song_art
         art = song_art(path)
         if art is not None:
             self.art.setPixmap(QPixmap.fromImage(art).scaled(58, 58, Qt.KeepAspectRatioByExpanding,
                                                              Qt.SmoothTransformation))
         else:
             self.art.clear()
+        self.changed.emit()
 
     def _status(self, st):
         if st == QMediaPlayer.LoadedMedia and getattr(self, "_pending_start", 0):
@@ -311,6 +341,7 @@ class NowPlayingBar(QWidget):
 
     def _state(self, _st):
         self._sync_buttons()
+        self.changed.emit()
 
     def _volume(self, v):
         self.audio.setVolume(v / 100)

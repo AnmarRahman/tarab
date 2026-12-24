@@ -13,6 +13,8 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QHeaderView, QStyle, QStyledItemDelegate, QTreeWidget, QTreeWidgetItem,
 )
 
+from .art import LOADER, thumb
+from .smooth import SmoothScroll
 from .util import norm_path
 
 GREEN = QColor("#1ed760")
@@ -103,11 +105,11 @@ class TrackTable(QTreeWidget):
     menu_requested = Signal(object)       # global position of a right-click
     reordered = Signal(list)              # new order of paths after a drag
 
-    def __init__(self, main, reorderable: bool = False, show_album: bool = True):
+    def __init__(self, main, reorderable: bool = False, show_album: bool = True,
+                 embedded: bool = False):
         super().__init__()
         self.main = main
         self.playing = ""
-        self._art: dict[str, QPixmap | None] = {}
         self.setObjectName("tracks")
         self.setColumnCount(4)
         self.setHeaderLabels(["#", "Title", "Album", "Time"])
@@ -118,7 +120,8 @@ class TrackTable(QTreeWidget):
         self.setAllColumnsShowFocus(True)
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        SmoothScroll(self, through=embedded)
+        LOADER.ready.connect(self._art_ready)
         self.setItemDelegate(_Delegate(self))
         self.setFrameShape(QTreeWidget.NoFrame)
         h = self.header()
@@ -145,13 +148,19 @@ class TrackTable(QTreeWidget):
 
     # ------------------------------------------------------------------ data
     def art_for(self, path: str) -> QPixmap | None:
-        k = norm_path(path)
-        if k not in self._art:
-            from .gui_shell import song_art
-            img = song_art(path)
-            self._art[k] = (QPixmap.fromImage(img).scaled(ART * 2, ART * 2, Qt.KeepAspectRatioByExpanding,
-                                                          Qt.SmoothTransformation) if img is not None else None)
-        return self._art[k]
+        return thumb(path, ART * 2)       # never waits for a file: _art_ready repaints when it's loaded
+
+    def _art_ready(self, key: str):
+        if not self.isVisible():
+            return
+        it = self.itemAt(0, 0)
+        while it is not None:
+            r = self.visualItemRect(it)
+            if r.top() > self.viewport().height():
+                break
+            if norm_path(it.data(0, PATH)) == key:
+                self.viewport().update(0, r.top(), self.viewport().width(), r.height())
+            it = self.itemBelow(it)
 
     def fill(self, rows: list[dict]):
         """rows: {path, title, artist, album, duration, missing?, new?}"""

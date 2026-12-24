@@ -5,7 +5,7 @@ import os
 import sys
 import traceback
 
-from PySide6.QtCore import QObject, QSettings, QSize, Qt, QThread, QUrl, Signal
+from PySide6.QtCore import QEvent, QObject, QSettings, QSize, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QAction, QBrush, QColor, QDesktopServices, QFont, QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from . import __version__, ops
+from . import __version__, art, ops
 from .matcher import LABEL, DupGroup, find_duplicates, load_decisions, save_decisions
 from .planner import ConsolidateOptions, build_consolidation_plan
 from .importer import ADD, SKIP, USE_EXISTING, USE_EXISTING_KEEP, ImportItem, analyse_imports
@@ -664,7 +664,8 @@ class _PlaylistHeader(QWidget):
         self.setMinimumHeight(250)
         lay = QVBoxLayout(self); lay.setContentsMargins(24, 14, 24, 20); lay.setSpacing(6)
         top = QHBoxLayout()
-        self.back = QPushButton("‹"); self.back.setObjectName("roundbtn"); self.back.setFixedSize(34, 34)
+        from .gui_shell import round_button
+        self.back = round_button("back", 34)
         self.back.setToolTip("All playlists")
         top.addWidget(self.back); top.addStretch(1)
         lay.addLayout(top)
@@ -679,6 +680,7 @@ class _PlaylistHeader(QWidget):
         self.title = QLabel()
         self.title.setStyleSheet("font-family:'Segoe UI'; font-size:40pt; font-weight:bold; background:transparent")
         self.title.setMinimumWidth(80)
+        self.title.setAlignment(Qt.AlignLeft | Qt.AlignVCenter | Qt.AlignAbsolute)    # Arabic names too
         col.addWidget(self.title)
         self.meta = QLabel(); self.meta.setStyleSheet("font-size:10pt; background:transparent")
         col.addWidget(self.meta)
@@ -1398,6 +1400,8 @@ class MainWindow(QMainWindow):
         self.lib: Library | None = None
         self.groups: list[DupGroup] = []
         self._threads = []
+        self.mini = None
+        self.in_mini = False
 
         self.root_label = QLabel()   # kept for older code paths; the folder shows in the sidebar/settings
         self.overview = OverviewTab(self)
@@ -1429,6 +1433,7 @@ class MainWindow(QMainWindow):
             sc = QShortcut(QKeySequence(key), self); sc.activated.connect(self.player_bar.toggle)
         QShortcut(QKeySequence(Qt.Key_MediaNext), self).activated.connect(self.player_bar.next)
         QShortcut(QKeySequence(Qt.Key_MediaPrevious), self).activated.connect(self.player_bar.prev)
+        QShortcut(QKeySequence("Ctrl+M"), self).activated.connect(self.enter_mini)
         self.sidebar.nav.setCurrentRow(0)
         self.progress = QProgressBar(); self.progress.setMaximumWidth(300); self.progress.hide()
         self.statusBar().addPermanentWidget(self.progress)
@@ -1490,6 +1495,53 @@ class MainWindow(QMainWindow):
     def _now_playing(self, path):
         for t in (self.playlists.songs, self.pages["songs"].table, self.pages["home"].recent):
             t.set_playing(path)
+
+    # mini player --------------------------------------------------------------
+    def enter_mini(self):
+        """Put the big window away, with its lists and pictures, and show the small player."""
+        from PySide6.QtCore import QTimer
+        from .miniplayer import MiniPlayer
+        if self.in_mini or QApplication.activeModalWidget():
+            return
+        self.in_mini = True
+        if self.mini is None:
+            self.mini = MiniPlayer(self)
+        self.mini.open()            # before hiding this one: Qt quits when no window is left
+        self.hide()
+        self._list_pos = self.playlists.songs.verticalScrollBar().value()
+        home, songs, pls = (self.pages[k] for k in ("home", "songs", "playlists"))
+        for w in (home.grid, home.recent, songs.table, pls.grid, self.sidebar.library, self.playlists.songs):
+            w.clear()
+        QTimer.singleShot(1000, self._slim)
+
+    def leave_mini(self):
+        if not self.in_mini:
+            return
+        self.in_mini = False
+        self.sidebar.fill_library(self.playlists.playlists)
+        self.playlists._show()
+        page = self.stack.currentWidget()
+        if hasattr(page, "refresh"):
+            page.refresh()
+        self.show(); self.raise_(); self.activateWindow()
+        self.playlists.songs.verticalScrollBar().setValue(self._list_pos)
+        self.mini.hide()
+        self._check_outside_changes()
+
+    def close_from_mini(self):
+        self.close()
+        self.mini.hide()
+        QApplication.quit()
+
+    def _slim(self):
+        if self.in_mini or self.isMinimized():
+            art.free_memory()
+
+    def changeEvent(self, e):                                       # noqa: N802
+        super().changeEvent(e)
+        if e.type() == QEvent.WindowStateChange and self.isMinimized():
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(1000, self._slim)
 
     # navigation ---------------------------------------------------------------
     def _nav(self, row: int):
@@ -1570,6 +1622,7 @@ class MainWindow(QMainWindow):
         quiet: don't lock the window or show progress (automatic refresh)."""
         if moves_files:
             self.player_bar.release()
+            art.LOADER.hold()
         if not quiet:
             self.body.setEnabled(False)
             self.progress.show(); self.progress.setRange(0, 0)
@@ -1591,6 +1644,7 @@ class MainWindow(QMainWindow):
             if not quiet:
                 self.body.setEnabled(True); self.progress.hide()
             if moves_files:
+                art.LOADER.resume()
                 self.player_bar.resume_after_release(moved)
 
         def ok(res):
@@ -1720,6 +1774,8 @@ class MainWindow(QMainWindow):
         self._seen_sig = self._journal_sig()
 
     def _check_outside_changes(self):
+        if self.in_mini:
+            return          # checked when the full window comes back
         if not self.lib or not self.body.isEnabled() or getattr(self, "_quiet_scan", False):
             return
         sig = self._journal_sig()

@@ -4,6 +4,8 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -1410,6 +1412,68 @@ class BotWiringTests(unittest.TestCase):
                 self.assertIn("owner", why[0])
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class ArtTests(unittest.TestCase):
+    """Album art for the window: shared between songs, loaded in the background, let go before files move."""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        from musiclib import art, tags
+        from PySide6.QtCore import QBuffer
+        from PySide6.QtGui import QColor, QImage
+        self.art = art
+        img = QImage(900, 900, QImage.Format_RGB32); img.fill(QColor("#336699"))
+        b = QBuffer(); b.open(QBuffer.WriteOnly); img.save(b, "PNG")
+        self.pic, self.reads = bytes(b.data()), []
+        self.gate = threading.Event(); self.gate.set()
+        art._KEY.clear(); art._JPEG.clear(); art._THUMBS.clear()
+
+        def read(path):
+            self.reads.append(path)
+            self.gate.wait(5)
+            return None if "none" in path else self.pic
+        p = mock.patch.object(tags, "read_cover", read); p.start(); self.addCleanup(p.stop)
+
+    def spin(self, until):
+        end = time.time() + 5
+        while not until() and time.time() < end:
+            self.app.processEvents(); time.sleep(.005)
+        self.assertTrue(until())
+
+    def test_same_cover_is_kept_once_and_small(self):
+        a, b = self.art.song_art("x/أغنية.mp3"), self.art.song_art("x/b.mp3")
+        self.assertEqual((a.width(), b.width()), (300, 300))
+        self.assertEqual(len(self.art._JPEG), 1)
+        self.assertIsNone(self.art.song_art("x/none.mp3"))
+        self.art.song_art("x/none.mp3")
+        self.assertEqual(len(self.reads), 3)
+
+    def test_lists_never_wait_for_a_file(self):
+        self.gate.clear()
+        self.assertIsNone(self.art.thumb("y/a.mp3", 80))        # comes back at once, though the file is slow
+        self.gate.set()
+        self.spin(lambda: self.art.thumb("y/a.mp3", 80) is not None)
+        self.assertEqual(self.art.thumb("y/a.mp3", 80).width(), 80)
+
+    def test_hold_waits_for_the_open_file_and_stops_new_ones(self):
+        self.gate.clear()
+        self.art.thumb("z/a.mp3", 80)
+        self.spin(lambda: self.reads)
+        threading.Timer(.1, self.gate.set).start()
+        self.art.LOADER.hold()
+        try:
+            self.assertFalse(self.art.LOADER._busy)
+            self.art.thumb("z/b.mp3", 80); time.sleep(.1)
+            self.assertEqual(self.reads, ["z/a.mp3"])
+        finally:
+            self.art.LOADER.resume()
+        self.spin(lambda: len(self.reads) == 2)
 
 
 if __name__ == "__main__":

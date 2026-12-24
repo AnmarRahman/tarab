@@ -18,7 +18,9 @@ from PySide6.QtWidgets import (
     QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from .art import art_key, song_art
 from .flowlayout import FlowLayout
+from .smooth import SmoothScroll
 from .util import fmt_duration, human_size, long_path, norm_path
 
 ACCENT = "#1DB954"
@@ -101,18 +103,18 @@ QMenu::item {{ padding: 6px 18px; border-radius: 4px; }}
 QMenu::item:selected {{ background: #3a3a3a; }}
 QToolTip {{ background: #282828; color: {TEXT}; border: 1px solid #3a3a3a; padding: 4px; }}
 QStatusBar {{ background: #000; color: {SUBTLE}; }}
+QWidget#mini {{ background: #181818; border: 1px solid #3a3a3a; }}
 QWidget#player {{ background: #000000; border-top: 1px solid #1f1f1f; }}
 QPushButton#bigplay {{ background: {ACCENT}; border: none; border-radius: 28px; }}
 QPushButton#bigplay:hover {{ background: #3be477; }}
 QPushButton#iconbtn {{ background: transparent; border: none; color: {SUBTLE}; font-size: 18pt; padding: 0; }}
 QPushButton#iconbtn:hover {{ color: {TEXT}; }}
 QPushButton#iconbtn::menu-indicator {{ image: none; width: 0; }}
-QPushButton#pill {{ background: transparent; border: 1px solid #727272; border-radius: 16px; padding: 6px 16px;
+QPushButton#pill {{ background: transparent; border: 1px solid #727272; border-radius: 14px; padding: 6px 16px;
     font-weight: 700; }}
 QPushButton#pill:hover {{ border-color: {TEXT}; }}
 QPushButton#pill::menu-indicator {{ image: none; width: 0; }}
-QPushButton#roundbtn {{ background: rgba(0,0,0,0.45); border: none; border-radius: 15px; font-size: 13pt;
-    font-weight: 700; color: {TEXT}; padding: 0; }}
+QPushButton#roundbtn {{ background: rgba(0,0,0,0.45); border: none; border-radius: 15px; padding: 0; }}
 QPushButton#roundbtn:hover {{ background: #2a2a2a; }}
 QTreeWidget#tracks {{ background: transparent; border: none; outline: 0; }}
 QTreeWidget#tracks::item {{ border: none; }}
@@ -145,6 +147,15 @@ _PALETTES = [("#1DB954", "#0b3d20"), ("#E8115B", "#4a0820"), ("#1E3264", "#0a143
 def primary(btn: QPushButton) -> QPushButton:
     btn.setProperty("primary", True)
     return btn
+
+
+def round_button(kind: str, size: int) -> QPushButton:
+    """A round button with a drawn icon (text characters like ‹ don't sit in the middle)."""
+    from .player import _icon
+    b = QPushButton(); b.setObjectName("roundbtn"); b.setFixedSize(size, size)
+    b.setIcon(_icon(kind, TEXT)); b.setIconSize(QSize(size // 2, size // 2))
+    b.setStyleSheet(f"border-radius: {size // 2}px")
+    return b
 
 
 def danger(btn: QPushButton) -> QPushButton:
@@ -187,35 +198,16 @@ def cover_pixmap(name: str, size: int, image: QImage | None = None, radius: int 
     return pm
 
 
-_ART: dict[str, QImage | None] = {}   # song path -> its embedded album art (small), read once
-
-
-def song_art(path: str, size: int = 300) -> QImage | None:
-    """The album art embedded in a song file (cached)."""
-    k = norm_path(path)
-    if k not in _ART:
-        img = None
-        try:
-            from .tags import read_cover
-            data = read_cover(path)
-            if data:
-                q = QImage.fromData(data)
-                if not q.isNull():
-                    img = q.scaled(size, size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-        except Exception:
-            img = None
-        _ART[k] = img
-    return _ART[k]
-
-
 def mosaic(paths: list[str], size: int = 300, scan_limit: int = 60) -> QImage | None:
     """Spotify-style playlist cover from its songs' album art: 4 different covers in a 2x2 grid,
     or the first cover when there are fewer."""
-    arts, seen = [], set()
+    arts, seen, covers = [], set(), set()
     for p in paths[:scan_limit]:
-        img = song_art(p)
-        if img is None:
+        cover = art_key(p)
+        if cover is None or cover in covers:
             continue
+        covers.add(cover)
+        img = song_art(p)
         key = bytes(img.scaled(8, 8).constBits())
         if key in seen:
             continue
@@ -274,6 +266,7 @@ def page_scroll(inner: QWidget) -> QScrollArea:
     sa = QScrollArea(); sa.setWidgetResizable(True); sa.setFrameShape(QFrame.NoFrame)
     sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
     sa.setWidget(inner)
+    SmoothScroll(sa)
     return sa
 
 
@@ -334,15 +327,16 @@ class Sidebar(QWidget):
         lib_head = QHBoxLayout()
         t = label("Your Library"); t.setStyleSheet(f"color:{SUBTLE}; font-weight:700; font-size:10.5pt")
         lib_head.addWidget(t); lib_head.addStretch(1)
-        b = QPushButton("+"); b.setObjectName("roundbtn"); b.setFixedSize(30, 30); b.setToolTip("Create playlist")
+        b = round_button("plus", 30); b.setToolTip("Create playlist")
         b.clicked.connect(main.new_playlist); lib_head.addWidget(b)
-        b = QPushButton("↓"); b.setObjectName("roundbtn"); b.setFixedSize(30, 30)
+        b = round_button("down", 30)
         b.setToolTip("Search or download from YouTube / YouTube Music"); b.clicked.connect(main.download)
         lib_head.addWidget(b)
         v.addLayout(lib_head)
         self.library = QListWidget(); self.library.setObjectName("library")
         self.library.setIconSize(QSize(42, 42))
         self.library.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        SmoothScroll(self.library)
         self.library.itemClicked.connect(lambda it: main.open_playlist(it.data(Qt.UserRole)))
         v.addWidget(self.library, 1)
         self.folder = label("No music folder yet", "subtle", wrap=True)
@@ -352,7 +346,7 @@ class Sidebar(QWidget):
 
 # ====================================================================== playlist grid
 class PlaylistGrid(QListWidget):
-    def __init__(self, on_open, tile: int = 168):
+    def __init__(self, on_open, tile: int = 168, embedded: bool = False):
         super().__init__()
         self.setObjectName("grid")
         self.on_open = on_open
@@ -367,6 +361,7 @@ class PlaylistGrid(QListWidget):
         self.setIconSize(QSize(tile, tile))
         self.setGridSize(QSize(tile + 32, tile + 74))
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        SmoothScroll(self, through=embedded)
         self.itemClicked.connect(lambda it: self.on_open(it.data(Qt.UserRole)))
 
     def fill(self, playlists, limit: int | None = None):
@@ -416,13 +411,13 @@ class HomePage(QWidget):
         row.addWidget(label("Your playlists", "h2")); row.addStretch(1)
         b = QPushButton("Show all"); b.clicked.connect(lambda: main.go("playlists")); row.addWidget(b)
         v.addLayout(row)
-        self.grid = PlaylistGrid(main.open_playlist, tile=140)
+        self.grid = PlaylistGrid(main.open_playlist, tile=140, embedded=True)
         self.grid.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.grid.setFixedHeight(2 * (140 + 74) + 16)
         v.addWidget(self.grid)
         v.addWidget(label("Recently added", "h2"))
         from .gui_tracks import TrackTable
-        self.recent = TrackTable(main)
+        self.recent = TrackTable(main, embedded=True)
         self.recent.setFixedHeight(10 * 56 + 36)
         self.recent.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.recent.play_requested.connect(self._play_recent)
