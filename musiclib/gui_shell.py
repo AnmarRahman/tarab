@@ -556,6 +556,8 @@ def track_menu(main, paths: list[str], play_cb, parent=None):
     pt = main.playlists
     m = QMenu(parent)
     m.addAction("▶  Play", play_cb)
+    m.addAction("Play next", lambda: main.queue_songs(paths, True))
+    m.addAction("Add to queue", lambda: main.queue_songs(paths, False))
     sub = m.addMenu("Add to playlist")
     sub.addAction("＋ New playlist…", lambda: pt.add_paths_to(None, paths))
     sub.addSeparator()
@@ -566,6 +568,95 @@ def track_menu(main, paths: list[str], play_cb, parent=None):
     m.addAction("Show in folder", lambda: reveal(paths[0]))
     m.addAction("Remove from library…", lambda: pt.remove_from_library(paths))
     return m
+
+
+class QueuePage(QWidget):
+    """What's playing, the songs you queued, and what follows in the list."""
+    SHOW = 50
+
+    def __init__(self, main):
+        super().__init__()
+        from .gui_tracks import TrackTable
+        self.main, self.bar = main, main.player_bar
+        inner = QWidget()
+        v = QVBoxLayout(inner); v.setContentsMargins(32, 28, 32, 28); v.setSpacing(12)
+        head = FlowLayout()
+        head.addWidget(label("Queue", "h1"))
+        self.clear_btn = QPushButton("Clear queue"); self.clear_btn.clicked.connect(self._clear)
+        head.addWidget(self.clear_btn)
+        v.addLayout(head)
+        self.empty = label("Nothing is playing. Start a song, or right-click one and choose “Add to queue”.", "subtle",
+                           wrap=True)
+        v.addWidget(self.empty)
+        self.parts = []
+        for reorder in (False, True, False):
+            title = label("", "h2"); v.addWidget(title)
+            t = TrackTable(main, reorderable=reorder, embedded=True)
+            t.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            v.addWidget(t)
+            self.parts.append((title, t))
+        self.more = label("", "subtle"); v.addWidget(self.more)
+        v.addStretch(1)
+        lay = QVBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(page_scroll(inner))
+        now, mine, rest = (t for _, t in self.parts)
+        now.play_requested.connect(lambda _: self.bar.toggle())
+        mine.play_requested.connect(self.bar.play_from_upnext)
+        mine.reordered.connect(self._reordered)
+        mine.menu_requested.connect(self._menu)
+        rest.play_requested.connect(lambda row: self.bar.play_from_list(self._coming[row]))
+        rest.menu_requested.connect(lambda pos: rest.selected_rows() and track_menu(
+            main, rest.selected_paths(), lambda: self.bar.play_from_list(self._coming[rest.selected_rows()[0]]),
+            self).exec(pos))
+        self._coming, self._shown = [], None
+        self.bar.changed.connect(lambda: self.isVisible() and self.refresh())
+
+    def showEvent(self, e):                                         # noqa: N802
+        super().showEvent(e)
+        self.refresh()
+
+    def refresh(self):
+        q = self.bar.q
+        cur, coming = self.bar.current, q.coming()
+        state = (cur, list(q.upnext), coming[:self.SHOW], len(coming), q.context, id(self.main.lib))
+        if state == self._shown:
+            return
+        self._shown = state
+        self._coming = coming[:self.SHOW]
+        lists = ([cur] if cur else [], q.upnext, [q.items[i] for i in self._coming])
+        where = q.context.removeprefix("Playlist: ").removesuffix(" (shuffle)")
+        titles = ("Now playing", "Next in queue", f"Next from: {where}" if where else "Next")
+        for (title, t), paths, text in zip(self.parts, lists, titles):
+            title.setText(text); title.setVisible(bool(paths)); t.setVisible(bool(paths))
+            t.fill(track_rows(self.main.lib, paths))
+            t.setFixedHeight(len(paths) * 56 + 40)
+        self.parts[0][1].set_playing(cur)
+        left = len(coming) - len(self._coming)
+        self.more.setText(f"and {left:,} more"); self.more.setVisible(left > 0)
+        self.empty.setVisible(not cur)
+        self.clear_btn.setVisible(bool(q.upnext))
+
+    def _clear(self):
+        self.bar.q.upnext.clear()
+        self.bar.queue_changed()
+
+    def _reordered(self, paths: list[str]):
+        self.bar.q.upnext[:] = paths
+        self.bar.queue_changed()
+
+    def _menu(self, pos):
+        from PySide6.QtWidgets import QMenu
+        rows = self.parts[1][1].selected_rows()
+        if not rows:
+            return
+        m = QMenu(self)
+        m.addAction("▶  Play", lambda: self.bar.play_from_upnext(rows[0]))
+        m.addAction("Remove from queue", lambda: self._drop(rows))
+        m.exec(pos)
+
+    def _drop(self, rows):
+        self.bar.q.upnext[:] = [p for i, p in enumerate(self.bar.q.upnext) if i not in rows]
+        self.bar.queue_changed()
 
 
 class SongsPage(QWidget):

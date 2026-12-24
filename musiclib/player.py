@@ -5,16 +5,22 @@ of the current file, because Windows won't move a file another program has open.
 """
 from __future__ import annotations
 
+import json
 import os
-import random
 
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget
 
-from PySide6.QtCore import QPointF, QRectF, QSize
+from PySide6.QtCore import QPointF, QRectF, QSize, QTimer
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap, QPolygonF
 
+from .playqueue import PlayQueue
 from .util import norm_path
+
+
+def _session_file() -> str:
+    from .botconfig import config_dir
+    return os.path.join(config_dir(), "player.json")
 
 
 def _mmss(ms: int) -> str:
@@ -64,6 +70,10 @@ def _icon(kind: str, color: str = "#b3b3b3", size: int = 64) -> QIcon:
         if kind == "repeat1":
             p.drawPolygon(QPolygonF([QPointF(x * u, y * u) for x, y in
                                      ((31, 24), (35, 24), (35, 40), (30.5, 40), (30.5, 29.5), (27, 31), (27, 27))]))
+    elif kind == "queue":
+        p.drawRoundedRect(QRectF(10 * u, 12 * u, 44 * u, 16 * u), 3 * u, 3 * u)
+        p.drawRoundedRect(QRectF(10 * u, 36 * u, 44 * u, 5 * u), 2 * u, 2 * u)
+        p.drawRoundedRect(QRectF(10 * u, 48 * u, 44 * u, 5 * u), 2 * u, 2 * u)
     elif kind in ("back", "plus", "down", "mini", "full"):
         from PySide6.QtGui import QPen
         p.setPen(QPen(QColor(color), 6 * u, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)); p.setBrush(Qt.NoBrush)
@@ -118,10 +128,8 @@ class NowPlayingBar(QWidget):
         self.setObjectName("player")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setFixedHeight(84)
-        self.queue: list[str] = []
-        self.index = -1
-        self.context = ""
-        self.shuffle = False
+        self.q = PlayQueue()
+        self._restored = self._dirty = False     # the session from last time: read yet? anything new to save?
         self._released_at: tuple[str, int, bool] | None = None
         self._seeking = False
 
@@ -174,10 +182,11 @@ class NowPlayingBar(QWidget):
         right.addWidget(QLabel("🔈"))
         self.vol = QSlider(Qt.Horizontal); self.vol.setRange(0, 100); self.vol.setFixedWidth(80)
         right.addWidget(self.vol)
-        rw = QWidget(); rw.setLayout(right); rw.setFixedWidth(160)
+        rw = QWidget(); rw.setLayout(right); rw.setFixedWidth(188); right.setSpacing(4)
+        self.queue_btn = self._btn("queue", "Queue: what plays next", main.toggle_queue, 32)
         self.mini_btn = self._btn("mini", "Mini player: a small window that uses less memory (Ctrl+M)",
                                   main.enter_mini, 32)
-        right.addWidget(self.mini_btn)
+        right.addWidget(self.queue_btn); right.addWidget(self.mini_btn)
         lay.addWidget(rw)
 
         self.player = None
@@ -194,6 +203,9 @@ class NowPlayingBar(QWidget):
             self.player.playbackStateChanged.connect(self._state)
             self.player.mediaStatusChanged.connect(self._status)
             self.player.errorOccurred.connect(self._error)
+            t = self._saver = QTimer(self); t.setInterval(5000)
+            t.timeout.connect(lambda: self.is_playing and self.save_session())
+            t.start()
         else:
             self.vol.setEnabled(False)
         self._sync_buttons()
@@ -212,7 +224,15 @@ class NowPlayingBar(QWidget):
 
     @property
     def current(self) -> str | None:
-        return self.queue[self.index] if 0 <= self.index < len(self.queue) else None
+        return self.q.current
+
+    @property
+    def shuffle(self) -> bool:
+        return self.q.shuffle
+
+    @shuffle.setter
+    def shuffle(self, on: bool):
+        self.q.set_shuffle(on)
 
     def play_queue(self, paths: list[str], index: int = 0, context: str = "", start_ms: int = 0):
         paths = [p for p in paths if p]
@@ -224,7 +244,7 @@ class NowPlayingBar(QWidget):
             except OSError:
                 pass
             return
-        self.queue, self.index, self.context = list(paths), max(0, min(index, len(paths) - 1)), context
+        self.q.start(paths, index, context)
         self._load(start_ms)
 
     def play_file(self, path: str, context: str = "", keep_position: bool = False):
@@ -243,32 +263,115 @@ class NowPlayingBar(QWidget):
             self.player.play()
 
     def next(self):
-        if not self.queue:
+        if not self.current:
             return
-        if self.shuffle and len(self.queue) > 1:
-            choices = [i for i in range(len(self.queue)) if i != self.index]
-            self.index = random.choice(choices)
-        elif self.index + 1 < len(self.queue):
-            self.index += 1
-        elif self.repeat != "off":
-            self.index = 0
+        if self.q.advance(self.repeat != "off"):
+            self._load()
         else:
             self.player.stop()
+
+    def prev(self):
+        if not self.current:
+            return
+        if self.position > 3000 or not self.q.back():
+            self.seek_to(0)
             return
         self._load()
 
-    def prev(self):
-        if not self.queue:
+    # songs queued by hand
+    def add_next(self, paths: list[str]):
+        self._enqueue(paths, front=True)
+
+    def add_last(self, paths: list[str]):
+        self._enqueue(paths, front=False)
+
+    def _enqueue(self, paths, front: bool):
+        paths = [p for p in paths if p]
+        if not paths:
             return
-        if self.player.position() > 3000 or self.index == 0:
-            self.player.setPosition(0)
-            return
-        self.index -= 1
+        if not self.current:            # nothing to wait for
+            self.play_queue(paths[:1], 0, "Queue")
+            paths = paths[1:]
+        at = 0 if front else len(self.q.upnext)
+        self.q.upnext[at:at] = paths
+        self.queue_changed()
+
+    def queue_changed(self):
+        self._dirty = True
+        self.save_session()
+        self.changed.emit()
+
+    def play_from_list(self, index: int):
+        self.q.jump(index)
         self._load()
+
+    def play_from_upnext(self, i: int):
+        self.q.jump_upnext(i)
+        self._load()
+
+    # position (also while the file isn't open)
+    @property
+    def position(self) -> int:
+        if self._released_at:
+            return self._released_at[1]
+        return (getattr(self, "_pending_start", 0) or self.player.position()) if self.player else 0
+
+    def seek_to(self, ms: int):
+        if self._released_at:
+            self._released_at = (self._released_at[0], ms, self._released_at[2])
+            self._pos(ms)
+        elif self.player:
+            self.player.setPosition(ms)
+
+    # carry on where you left off
+    def save_session(self):
+        """The queue goes in a file (only when it changed), the position in the settings."""
+        if not self.player or not self._restored:
+            return
+        s = self.main.settings
+        s.setValue("resume_path", self.current or ""); s.setValue("resume_ms", self.position)
+        if not self._dirty:
+            return
+        self._dirty = False
+        f = _session_file()
+        try:
+            with open(f + ".tmp", "w", encoding="utf-8") as h:
+                json.dump(self.q.to_dict(), h, ensure_ascii=False)
+            os.replace(f + ".tmp", f)
+        except OSError:
+            pass
+
+    def restore_session(self):
+        """Once, when the library has been read: the song from last time, paused where it was."""
+        if self._restored or not self.player:
+            return
+        self._restored = True
+        if self.current:
+            return                      # you were quicker
+        try:
+            with open(_session_file(), encoding="utf-8") as h:
+                q = PlayQueue.from_dict(json.load(h))
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        self.q.set_shuffle(q.shuffle)
+        self._sync_buttons()
+        path = q.current
+        if not path or not self.main.lib or not self.main.lib.track(path):
+            return
+        self.q = q
+        s = self.main.settings
+        ms = int(s.value("resume_ms", 0) or 0) if s.value("resume_path", "") == path else 0
+        if ms > (self.main.lib.track(path).duration or 0) * 1000 - 3000:
+            ms = 0                      # it had finished
+        self._released_at = (path, ms, False)       # opened when you press play
+        self._dur(int((self.main.lib.track(path).duration or 0) * 1000))
+        self._pos(ms)
+        self._show_info(path)
+        self.track_changed.emit(path)
 
     def release(self):
         """Let go of the open file so Tarab (or the bot) can move it; remembers where it was."""
-        if not self.player or not self.current:
+        if not self.player or not self.current or self._released_at:
             return
         playing = self.player.playbackState() == QMediaPlayer.PlayingState
         self._released_at = (self.current, self.player.position(), playing)
@@ -282,10 +385,11 @@ class NowPlayingBar(QWidget):
         path, pos, playing = self._released_at
         if moved:
             path = moved.get(norm_path(path), path)
-            self.queue = [moved.get(norm_path(p), p) for p in self.queue]
+            self.q.moved(moved)
+            self._dirty = True
         if not os.path.exists(path):
             self._released_at = None
-            self.queue, self.index = [], -1
+            self.q.start([]); self.q.index = -1; self._dirty = True
             self.title.setText("Nothing playing"); self.artist.setText(""); self.where.setText("")
             self.art.clear(); self.seek.setRange(0, 0); self.t_now.setText("0:00"); self.t_all.setText("0:00")
             self.changed.emit()
@@ -298,8 +402,8 @@ class NowPlayingBar(QWidget):
         path = path or rp
         pos = rpos if pos is None else pos
         self._released_at = None
+        self._pending_start = pos
         self.player.setSource(QUrl.fromLocalFile(path))
-        self.player.setPosition(pos)
         if playing or rplaying:
             self.player.play()
 
@@ -308,14 +412,13 @@ class NowPlayingBar(QWidget):
         if not path:
             return
         self._released_at = None
+        self._pending_start = start_ms
         self.player.setSource(QUrl.fromLocalFile(path))
-        if start_ms:
-            self._pending_start = start_ms
-        else:
-            self._pending_start = 0
         self.player.play()
         self._show_info(path)
         self.track_changed.emit(path)
+        self._dirty = True
+        self.save_session()
 
     def _show_info(self, path: str):
         lib = self.main.lib
@@ -323,7 +426,7 @@ class NowPlayingBar(QWidget):
         title = (t.title if t and t.title else os.path.splitext(os.path.basename(path))[0])
         self.title.setText(_elide(title, 40)); self.title.setToolTip(path)
         self.artist.setText(_elide(t.display_artist if t else "", 48))
-        self.where.setText(_elide(self.context, 52))
+        self.where.setText(_elide("Queue" if self.q.extra else self.q.context, 52))
         from .art import song_art
         art = song_art(path)
         if art is not None:
@@ -362,11 +465,13 @@ class NowPlayingBar(QWidget):
     def _seek_done(self):
         self._seeking = False
         if self.player:
-            self.player.setPosition(self.seek.value())
+            self.seek_to(self.seek.value())
 
     def _state(self, _st):
         self._sync_buttons()
         self.changed.emit()
+        if not self.is_playing and not self._released_at:
+            self.save_session()
 
     def _volume(self, v):
         self.audio.setVolume(v / 100)
@@ -375,6 +480,7 @@ class NowPlayingBar(QWidget):
     def _toggle_shuffle(self):
         self.shuffle = not self.shuffle
         self._sync_buttons()
+        self.queue_changed()
 
     def _next_repeat(self):
         """off -> the whole list -> this song -> off"""
@@ -385,6 +491,7 @@ class NowPlayingBar(QWidget):
         self.repeat = mode
         self.main.settings.setValue("repeat", mode)
         self._sync_buttons()
+        self.changed.emit()
 
     def _sync_buttons(self):
         playing = bool(self.player) and self.player.playbackState() == QMediaPlayer.PlayingState

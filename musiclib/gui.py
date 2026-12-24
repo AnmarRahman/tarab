@@ -964,6 +964,8 @@ class PlaylistsTab(QWidget):
         paths = [self.songs.path_at(r) for r in rows]
         m = QMenu(self)
         m.addAction("▶  Play", lambda: self._play_from(rows[0]))
+        m.addAction("Play next", lambda: self.main.queue_songs(paths, True))
+        m.addAction("Add to queue", lambda: self.main.queue_songs(paths, False))
         sub = m.addMenu("Add to playlist")
         sub.addAction("＋ New playlist…", lambda: self.add_paths_to(None, paths))
         sub.addSeparator()
@@ -1420,19 +1422,22 @@ class MainWindow(QMainWindow):
         for key, _ in shell.Sidebar.PAGES:
             self.stack.addWidget(self.pages[key])
         self.sidebar.nav.currentRowChanged.connect(self._nav)
+        self.sidebar.nav.itemClicked.connect(
+            lambda _: self.stack.currentWidget() is self.queue_page and self._nav(self.sidebar.nav.currentRow()))
         self.body = QWidget(); hl = QHBoxLayout(self.body); hl.setContentsMargins(0, 0, 0, 0); hl.setSpacing(0)
         hl.addWidget(self.sidebar); hl.addWidget(self.stack, 1)
         from .player import NowPlayingBar
         self.player_bar = NowPlayingBar(self)
         self.player_bar.track_changed.connect(self._now_playing)
+        self.queue_page = shell.QueuePage(self)
+        self.stack.addWidget(self.queue_page)
+        self._before_queue = 0
         central = QWidget(); cv = QVBoxLayout(central); cv.setContentsMargins(0, 0, 0, 0); cv.setSpacing(0)
         cv.addWidget(self.body, 1); cv.addWidget(self.player_bar)
         self.setCentralWidget(central)
         from PySide6.QtGui import QKeySequence, QShortcut
-        for key in (Qt.Key_Space, Qt.Key_MediaTogglePlayPause, Qt.Key_MediaPlay):
-            sc = QShortcut(QKeySequence(key), self); sc.activated.connect(self.player_bar.toggle)
-        QShortcut(QKeySequence(Qt.Key_MediaNext), self).activated.connect(self.player_bar.next)
-        QShortcut(QKeySequence(Qt.Key_MediaPrevious), self).activated.connect(self.player_bar.prev)
+        QShortcut(QKeySequence(Qt.Key_Space), self).activated.connect(self.player_bar.toggle)
+        self._media_keys(QShortcut, QKeySequence)
         QShortcut(QKeySequence("Ctrl+M"), self).activated.connect(self.enter_mini)
         self.sidebar.nav.setCurrentRow(0)
         self.progress = QProgressBar(); self.progress.setMaximumWidth(300); self.progress.hide()
@@ -1496,6 +1501,50 @@ class MainWindow(QMainWindow):
         for t in (self.playlists.songs, self.pages["songs"].table, self.pages["home"].recent):
             t.set_playing(path)
 
+    # queue and media keys -----------------------------------------------------
+    def toggle_queue(self):
+        """Show what plays next, or go back to the page you were on."""
+        if self.stack.currentWidget() is self.queue_page:
+            self.stack.setCurrentIndex(self._before_queue)
+        else:
+            self._before_queue = self.stack.currentIndex()
+            self.stack.setCurrentWidget(self.queue_page)
+
+    def _media_keys(self, shortcut, keyseq):
+        bar = self.player_bar
+        try:
+            from . import mediakeys as mk
+            self.keys = mk.MediaKeys(int(self.winId()), self)
+        except Exception:           # no Windows media controls: at least while Tarab is in front
+            self.keys = None
+            for key, fn in ((Qt.Key_MediaTogglePlayPause, bar.toggle), (Qt.Key_MediaPlay, bar.toggle),
+                            (Qt.Key_MediaNext, bar.next), (Qt.Key_MediaPrevious, bar.prev)):
+                shortcut(keyseq(key), self).activated.connect(fn)
+            return
+
+        def pressed(button):
+            if not self.body.isEnabled():
+                return              # files are being moved
+            if button in (mk.PLAY, mk.PAUSE):
+                if (button == mk.PLAY) != bar.is_playing:
+                    bar.toggle()
+            elif button == mk.NEXT:
+                bar.next()
+            elif button == mk.PREVIOUS:
+                bar.prev()
+
+        def show():
+            now = (bar.title.text() if bar.current else "", bar.artist.text(),
+                   mk.PLAYING if bar.is_playing else mk.PAUSED)
+            if now != getattr(self, "_keys_shown", None):
+                self._keys_shown = now
+                try:
+                    self.keys.show(*now)
+                except OSError:
+                    pass
+        self.keys.pressed.connect(pressed)
+        bar.changed.connect(show)
+
     # mini player --------------------------------------------------------------
     def enter_mini(self):
         """Put the big window away and show the small player. The lists stay built, so coming back is instant."""
@@ -1556,6 +1605,13 @@ class MainWindow(QMainWindow):
     def open_playlist(self, name: str):
         self.go("playlists")
         self.pages["playlists"].open(name)
+
+    def queue_songs(self, paths: list[str], first: bool):
+        paths = [p for p in paths if os.path.exists(long_path(p))]
+        (self.player_bar.add_next if first else self.player_bar.add_last)(paths)
+        n = len(paths)
+        self.statusBar().showMessage(f"{n} song{'s' if n != 1 else ''} " +
+                                     ("will play next." if first else "added to the queue."), 4000)
 
     def _need_folder(self) -> bool:
         if self.lib:
@@ -1792,6 +1848,7 @@ class MainWindow(QMainWindow):
     def _scanned(self, lib: Library):
         self.lib = lib
         self._seen_sig = self._journal_sig()
+        self.player_bar.restore_session()
         self.groups = find_duplicates(lib.tracks)
         load_decisions(lib.root, self.groups)
         self.overview.refresh(lib, self.groups)
@@ -1833,6 +1890,10 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(note, 6000)
 
     def closeEvent(self, e):                                        # noqa: N802
+        self.player_bar.save_session()
+        self.settings.sync()
+        if self.keys:
+            self.keys.close()
         from . import jellyfin
         jellyfin.SCHEDULER.flush()      # a scan still waiting for its quiet minute: ask for it now
         super().closeEvent(e)

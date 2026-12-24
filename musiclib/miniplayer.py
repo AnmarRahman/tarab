@@ -6,9 +6,9 @@ from PySide6.QtGui import QColor, QGuiApplication, QKeySequence, QPainter, QPain
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QPushButton, QVBoxLayout, QWidget
 
 from .art import song_art
-from .player import REPEAT, _icon, _Seek
+from .player import _icon, _Seek
 
-ART = 76
+ART = 92
 
 
 class _Line(QLabel):
@@ -40,7 +40,7 @@ class MiniPlayer(QWidget):
         self.setObjectName("mini")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setWindowTitle(main.windowTitle())
-        self.setFixedSize(380, 100)
+        self.setFixedSize(380, 116)
         self.on_top = main.settings.value("mini_on_top", True, type=bool)
         self.setWindowFlag(Qt.WindowStaysOnTopHint, self.on_top)
         self._seeking = False
@@ -58,27 +58,27 @@ class MiniPlayer(QWidget):
         self.full_btn = self._btn("full", "Back to the full window", main.leave_mini, 26)
         top.addWidget(self.full_btn, 0, Qt.AlignTop)
         col.addLayout(top)
-        ctr = QHBoxLayout(); ctr.setSpacing(4)
+        ctr = QHBoxLayout(); ctr.setSpacing(10)
         self.prev_btn = self._btn("prev", "Previous", self.bar.prev, 28)
         self.play_btn = self._btn("play", "Play / pause (space)", self.bar.toggle, 30)
         self.next_btn = self._btn("next", "Next", self.bar.next, 28)
-        for b in (self.prev_btn, self.play_btn, self.next_btn):
+        self.shuffle_btn = self._btn("shuffle", "Shuffle", self.bar._toggle_shuffle, 28)
+        self.repeat_btn = self._btn("repeat", "", self.bar._next_repeat, 28)
+        ctr.addStretch(1)
+        for b in (self.shuffle_btn, self.prev_btn, self.play_btn, self.next_btn, self.repeat_btn):
             ctr.addWidget(b)
+        ctr.addStretch(1)
         self.seek = _Seek(Qt.Horizontal); self.seek.setRange(0, 0); self.seek.setFocusPolicy(Qt.NoFocus)
         self.seek.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
         self.seek.sliderReleased.connect(self._seek_done)
-        ctr.addSpacing(4); ctr.addWidget(self.seek, 1)
-        col.addLayout(ctr)
+        col.addStretch(1); col.addLayout(ctr); col.addWidget(self.seek)
         lay.addLayout(col, 1)
 
         self.bar.changed.connect(self._sync)
         if self.bar.player:
             self.bar.player.positionChanged.connect(self._pos)
             self.bar.player.durationChanged.connect(lambda ms: self.seek.setRange(0, ms))
-        for key, fn in ((Qt.Key_Space, self.bar.toggle), (Qt.Key_MediaTogglePlayPause, self.bar.toggle),
-                        (Qt.Key_MediaPlay, self.bar.toggle), (Qt.Key_MediaNext, self.bar.next),
-                        (Qt.Key_MediaPrevious, self.bar.prev), (Qt.Key_Escape, main.leave_mini),
-                        ("Ctrl+M", main.leave_mini)):
+        for key, fn in ((Qt.Key_Space, self.bar.toggle), (Qt.Key_Escape, main.leave_mini), ("Ctrl+M", main.leave_mini)):
             QShortcut(QKeySequence(key), self).activated.connect(fn)
         self._shown = None
 
@@ -94,6 +94,8 @@ class MiniPlayer(QWidget):
         if not self.isVisible():
             return
         self.play_btn.setIcon(_icon("pause" if self.bar.is_playing else "play", "#ffffff"))
+        self.shuffle_btn.setIcon(self.bar.shuffle_btn.icon()); self.repeat_btn.setIcon(self.bar.repeat_btn.icon())
+        self.repeat_btn.setToolTip(self.bar.repeat_btn.toolTip())
         path = self.bar.current
         if (path, self.bar.title.text()) == self._shown:
             return
@@ -126,7 +128,7 @@ class MiniPlayer(QWidget):
     def _seek_done(self):
         self._seeking = False
         if self.bar.player:
-            self.bar.player.setPosition(self.seek.value())
+            self.bar.seek_to(self.seek.value())
 
     # ------------------------------------------------------------------ the window
     def open(self):
@@ -141,7 +143,7 @@ class MiniPlayer(QWidget):
         self._shown = None
         self.show()
         if self.bar.player:
-            self.seek.setRange(0, self.bar.player.duration()); self.seek.setValue(self.bar.player.position())
+            self.seek.setRange(0, self.bar.seek.maximum()); self.seek.setValue(self.bar.position)
         self._sync()
         self.raise_(); self.activateWindow()
 
@@ -160,12 +162,6 @@ class MiniPlayer(QWidget):
 
     def contextMenuEvent(self, e):                                  # noqa: N802
         m = QMenu(self)
-        a = m.addAction("Shuffle"); a.setCheckable(True); a.setChecked(self.bar.shuffle)
-        a.triggered.connect(self.bar._toggle_shuffle)
-        for mode, text in REPEAT.items():
-            a = m.addAction(text); a.setCheckable(True); a.setChecked(self.bar.repeat == mode)
-            a.triggered.connect(lambda _=False, x=mode: self.bar.set_repeat(x))
-        m.addSeparator()
         a = m.addAction("Keep on top of other windows"); a.setCheckable(True); a.setChecked(self.on_top)
         a.toggled.connect(self.set_on_top)
         m.addAction("Back to the full window", self.main.leave_mini)

@@ -1499,5 +1499,66 @@ class ArtTests(unittest.TestCase):
         self.assertIsNone(gui_shell.playlist_jpeg(pl))
 
 
+class PlayQueueTests(unittest.TestCase):
+    def queue(self, n=6, at=0, shuffle=False):
+        from musiclib.playqueue import PlayQueue
+        q = PlayQueue(); q.set_shuffle(shuffle)
+        q.start([f"C:/m/أغنية {i}.mp3" for i in range(n)], at, "Playlist: عربي")
+        return q
+
+    def test_shuffle_plays_every_song_once(self):
+        for _ in range(20):
+            q = self.queue(shuffle=True, at=2)
+            seen = [q.index]
+            while q.advance():
+                seen.append(q.index)
+            self.assertEqual(sorted(seen), list(range(6)))
+            self.assertTrue(q.advance())                    # Next after the end: another round
+
+    def test_shuffle_with_repeat_never_plays_one_twice_in_a_row(self):
+        for _ in range(30):
+            q = self.queue(3, shuffle=True)
+            for _ in range(12):
+                last = q.index
+                self.assertTrue(q.advance(repeat=True))
+                self.assertNotEqual(q.index, last)
+
+    def test_previous_goes_back_through_a_shuffle_and_next_forward_again(self):
+        q = self.queue(shuffle=True)
+        order = [q.index]
+        for _ in range(4):
+            q.advance(); order.append(q.index)
+        back = [order[-1]]
+        while q.back():
+            back.append(q.index)
+        self.assertEqual(back, order[::-1])
+        again = [q.index]
+        for _ in range(4):
+            q.advance(); again.append(q.index)
+        self.assertEqual(again, order)
+
+    def test_queued_songs_come_first_then_the_list_goes_on(self):
+        q = self.queue(at=1)
+        q.upnext = ["a", "b"]
+        got = []
+        for _ in range(4):
+            q.advance(); got.append(q.current)
+        self.assertEqual(got, ["a", "b", q.items[2], q.items[3]])
+        q.upnext = ["a"]; q.advance(); q.back()
+        self.assertEqual(q.current, q.items[3])
+
+    def test_saved_and_moved(self):
+        import json
+        from musiclib.playqueue import PlayQueue
+        from musiclib.util import norm_path
+        q = self.queue(shuffle=True); q.upnext = [q.items[5]]; q.advance()
+        r = PlayQueue.from_dict(json.loads(json.dumps(q.to_dict())))
+        self.assertEqual(r.to_dict(), q.to_dict())
+        r.moved({norm_path(q.items[5]): "D:/new.mp3"})
+        self.assertEqual((r.current, r.items[5]), ("D:/new.mp3", "D:/new.mp3"))
+        with self.assertRaises(ValueError):
+            PlayQueue.from_dict({**q.to_dict(), "index": 99})
+
+
 if __name__ == "__main__":
     unittest.main()
