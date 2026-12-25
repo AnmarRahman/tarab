@@ -6,31 +6,9 @@ from PySide6.QtGui import QColor, QGuiApplication, QKeySequence, QPainter, QPain
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QPushButton, QVBoxLayout, QWidget
 
 from .art import song_art
-from .player import _icon, _Seek
+from .player import Line, _icon, _Seek
 
 ART = 92
-
-
-class _Line(QLabel):
-    """One line of text, shortened to fit."""
-
-    def __init__(self, style: str):
-        super().__init__()
-        self.setStyleSheet(style + "; background:transparent")
-        self.setMinimumWidth(10)
-        self.setAlignment(Qt.AlignLeft | Qt.AlignVCenter | Qt.AlignAbsolute)
-        self.full = ""
-
-    def set(self, text: str):
-        self.full = text
-        self._fit()
-
-    def _fit(self):
-        self.setText(self.fontMetrics().elidedText(self.full, Qt.ElideRight, self.width()))
-
-    def resizeEvent(self, e):                                       # noqa: N802
-        super().resizeEvent(e)
-        self._fit()
 
 
 class MiniPlayer(QWidget):
@@ -51,8 +29,8 @@ class MiniPlayer(QWidget):
         col = QVBoxLayout(); col.setSpacing(0); col.setContentsMargins(0, 0, 0, 0)
         top = QHBoxLayout(); top.setSpacing(4)
         names = QVBoxLayout(); names.setSpacing(0)
-        self.title = _Line("font-weight:600; font-size:10pt")
-        self.artist = _Line("color:#a7a7a7; font-size:9pt")
+        self.title = Line("font-weight:600; font-size:10pt")
+        self.artist = Line("color:#a7a7a7; font-size:9pt")
         names.addWidget(self.title); names.addWidget(self.artist)
         top.addLayout(names, 1)
         self.full_btn = self._btn("full", "Back to the full window", main.leave_mini, 26)
@@ -97,10 +75,10 @@ class MiniPlayer(QWidget):
         self.shuffle_btn.setIcon(self.bar.shuffle_btn.icon()); self.repeat_btn.setIcon(self.bar.repeat_btn.icon())
         self.repeat_btn.setToolTip(self.bar.repeat_btn.toolTip())
         path = self.bar.current
-        if (path, self.bar.title.text()) == self._shown:
+        if (path, self.bar.title.full) == self._shown:
             return
-        self._shown = (path, self.bar.title.text())
-        self.title.set(self.bar.title.text()); self.artist.set(self.bar.artist.text())
+        self._shown = (path, self.bar.title.full)
+        self.title.set(self.bar.title.full); self.artist.set(self.bar.artist.full)
         self.setWindowTitle(" · ".join(x for x in (self.title.full, self.artist.full) if x) if path
                             else self.main.windowTitle())
         self.art.setPixmap(self._cover(path))

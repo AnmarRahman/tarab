@@ -9,7 +9,7 @@ import json
 import os
 
 from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSizePolicy, QSlider, QVBoxLayout, QWidget
 
 from PySide6.QtCore import QPointF, QRectF, QSize, QTimer
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap, QPolygonF
@@ -115,6 +115,33 @@ class _Seek(QSlider):
         super().mousePressEvent(e)
 
 
+class Line(QLabel):
+    """One line of text, shortened to fit. Its size never depends on the text, so nothing around it moves."""
+
+    def __init__(self, style: str):
+        super().__init__()
+        self.setStyleSheet(style + "; background:transparent")
+        self.setAlignment(Qt.AlignLeft | Qt.AlignVCenter | Qt.AlignAbsolute)      # Arabic titles too
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.full = ""
+
+    def sizeHint(self):                                             # noqa: N802
+        return QSize(0, self.fontMetrics().height() + 2)
+
+    minimumSizeHint = sizeHint
+
+    def set(self, text: str):
+        self.full = text or ""
+        self._fit()
+
+    def _fit(self):
+        self.setText(self.fontMetrics().elidedText(self.full, Qt.ElideRight, self.width()))
+
+    def resizeEvent(self, e):                                       # noqa: N802
+        super().resizeEvent(e)
+        self._fit()
+
+
 REPEAT = {"off": "Repeat: off", "all": "Repeat: the whole list", "one": "Repeat: this song"}
 
 
@@ -140,17 +167,15 @@ class NowPlayingBar(QWidget):
         self.art.setStyleSheet("background:#282828; border-radius:4px")
         left.addWidget(self.art)
         tv = QVBoxLayout(); tv.setSpacing(2); tv.addStretch(1)
-        self.title = QLabel("Nothing playing"); self.title.setStyleSheet("font-weight:600")
-        self.artist = QLabel(""); self.artist.setStyleSheet("color:#a7a7a7; font-size:9pt")
-        self.where = QLabel(""); self.where.setStyleSheet("color:#7a7a7a; font-size:8pt")
+        self.title = Line("font-weight:600"); self.title.set("Nothing playing")
+        self.artist = Line("color:#a7a7a7; font-size:9pt")
+        self.where = Line("color:#7a7a7a; font-size:8pt")
         for w in (self.title, self.artist, self.where):
-            w.setMaximumWidth(290); w.setMinimumWidth(10)
-            w.setAlignment(Qt.AlignLeft | Qt.AlignVCenter | Qt.AlignAbsolute)      # Arabic titles too
             tv.addWidget(w)
         tv.addStretch(1)
-        left.addLayout(tv)
-        lw = QWidget(); lw.setLayout(left); lw.setMinimumWidth(150); lw.setMaximumWidth(360)
-        lay.addWidget(lw)
+        left.addLayout(tv, 1); left.setContentsMargins(0, 0, 0, 0)
+        self._left = QWidget(); self._left.setLayout(left)
+        lay.addWidget(self._left)
         # centre: controls and position
         mid = QVBoxLayout(); mid.setSpacing(4)
         ctr = QHBoxLayout(); ctr.setSpacing(10); ctr.addStretch(1)
@@ -170,6 +195,10 @@ class NowPlayingBar(QWidget):
         pos = QHBoxLayout()
         self.t_now = QLabel("0:00"); self.t_now.setStyleSheet("color:#a7a7a7; font-size:8.5pt")
         self.t_all = QLabel("0:00"); self.t_all.setStyleSheet("color:#a7a7a7; font-size:8.5pt")
+        for t, side in ((self.t_now, Qt.AlignRight), (self.t_all, Qt.AlignLeft)):
+            t.ensurePolished()
+            t.setFixedWidth(t.fontMetrics().horizontalAdvance("0:00:00") + 4)     # room for an hour-long mix
+            t.setAlignment(side | Qt.AlignVCenter)
         self.seek = _Seek(Qt.Horizontal); self.seek.setRange(0, 0)
         self.seek.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
         self.seek.sliderReleased.connect(self._seek_done)
@@ -179,15 +208,16 @@ class NowPlayingBar(QWidget):
         lay.addLayout(mid, 1)
         # right: volume
         right = QHBoxLayout()
+        right.setContentsMargins(0, 0, 0, 0); right.addStretch(1)
         right.addWidget(QLabel("🔈"))
         self.vol = QSlider(Qt.Horizontal); self.vol.setRange(0, 100); self.vol.setFixedWidth(80)
         right.addWidget(self.vol)
-        rw = QWidget(); rw.setLayout(right); rw.setFixedWidth(188); right.setSpacing(4)
+        self._right = QWidget(); self._right.setLayout(right); right.setSpacing(4)
         self.queue_btn = self._btn("queue", "Queue: what plays next", main.toggle_queue, 32)
         self.mini_btn = self._btn("mini", "Mini player: a small window that uses less memory (Ctrl+M)",
                                   main.enter_mini, 32)
         right.addWidget(self.queue_btn); right.addWidget(self.mini_btn)
-        lay.addWidget(rw)
+        lay.addWidget(self._right)
 
         self.player = None
         if AVAILABLE:
@@ -209,6 +239,12 @@ class NowPlayingBar(QWidget):
         else:
             self.vol.setEnabled(False)
         self._sync_buttons()
+
+    def resizeEvent(self, e):                                       # noqa: N802
+        """Both sides are equally wide and only follow the window, so the buttons stay in the middle."""
+        super().resizeEvent(e)
+        side = max(190, min(360, int(self.width() * .27)))
+        self._left.setFixedWidth(side); self._right.setFixedWidth(side)
 
     def _btn(self, kind, tip, fn, size):
         b = QPushButton(); b.setToolTip(tip); b.clicked.connect(fn)
@@ -390,7 +426,7 @@ class NowPlayingBar(QWidget):
         if not os.path.exists(path):
             self._released_at = None
             self.q.start([]); self.q.index = -1; self._dirty = True
-            self.title.setText("Nothing playing"); self.artist.setText(""); self.where.setText("")
+            self.title.set("Nothing playing"); self.artist.set(""); self.where.set("")
             self.art.clear(); self.seek.setRange(0, 0); self.t_now.setText("0:00"); self.t_all.setText("0:00")
             self.changed.emit()
             return
@@ -424,9 +460,9 @@ class NowPlayingBar(QWidget):
         lib = self.main.lib
         t = lib.track(path) if lib else None
         title = (t.title if t and t.title else os.path.splitext(os.path.basename(path))[0])
-        self.title.setText(_elide(title, 40)); self.title.setToolTip(path)
-        self.artist.setText(_elide(t.display_artist if t else "", 48))
-        self.where.setText(_elide("Queue" if self.q.extra else self.q.context, 52))
+        self.title.set(title); self.title.setToolTip(path)
+        self.artist.set(t.display_artist if t else "")
+        self.where.set("Queue" if self.q.extra else self.q.context)
         from .art import song_art
         art = song_art(path)
         if art is not None:
@@ -448,7 +484,7 @@ class NowPlayingBar(QWidget):
 
     def _error(self, *_):
         if self.player.error() != QMediaPlayer.NoError:
-            self.where.setText("Can't play this file: " + _elide(self.player.errorString(), 60))
+            self.where.set("Can't play this file: " + self.player.errorString())
 
     def _pos(self, ms):
         if not self._seeking:
@@ -502,8 +538,3 @@ class NowPlayingBar(QWidget):
         self.repeat_btn.setToolTip(REPEAT[self.repeat])
         for b in (self.prev_btn, self.next_btn, self.play_btn, self.shuffle_btn, self.repeat_btn):
             b.setEnabled(bool(self.player))
-
-
-def _elide(text: str, n: int) -> str:
-    text = text or ""
-    return text if len(text) <= n else text[: n - 1] + "…"

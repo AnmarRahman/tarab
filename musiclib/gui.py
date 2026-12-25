@@ -1534,7 +1534,7 @@ class MainWindow(QMainWindow):
                 bar.prev()
 
         def show():
-            now = (bar.title.text() if bar.current else "", bar.artist.text(),
+            now = (bar.title.full if bar.current else "", bar.artist.full,
                    mk.PLAYING if bar.is_playing else mk.PAUSED)
             if now != getattr(self, "_keys_shown", None):
                 self._keys_shown = now
