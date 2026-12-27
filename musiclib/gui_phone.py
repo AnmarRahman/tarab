@@ -467,7 +467,7 @@ def download_from_youtube(main, current_playlist: str | None, has_unsaved: bool)
         def found(results):
             r = ResultsDialog(main, query, results)
             if r.exec() == QDialog.Accepted and r.chosen():
-                _download(main, svc, r.chosen().url, current_playlist)
+                _download(main, svc, r.chosen().url, current_playlist, query, results)
         main.run_bg(find, on_done=found)
         return
     _download(main, svc, text, current_playlist)
@@ -478,12 +478,31 @@ def _playlist_names(plan):
     return playlist_names_in(plan)
 
 
-def _download(main, svc, text: str, current_playlist: str | None):
+def _download(main, svc, text: str, current_playlist: str | None, query: str = "", results: list | None = None):
 
     def work(progress=None):
-        return svc.prepare(text, None, (lambda m: progress(0, 0, m)) if progress else None)
+        try:
+            return svc.prepare(text, None, (lambda m: progress(0, 0, m)) if progress else None)
+        except dl.DownloadError as e:
+            link, song = dl.parse_link(text), query or getattr(e, "song", "")
+            if not dl.problems_of(e) or not link or link.kind != "video" or not song:
+                raise
+            problem = dl.problems_of(e)[0]              # refused by YouTube: look for other versions
+            rest = dl.other_versions(results or [], problem)
+            if not rest:
+                rest = dl.other_versions(dl.search(song, svc.tools()), problem)
+            if not rest:
+                raise
+            return problem, song, rest
 
     def prepared(prop):
+        if isinstance(prop, tuple):
+            problem, song, rest = prop
+            QMessageBox.information(main, "Pick another version", str(problem))
+            r = ResultsDialog(main, song, rest)
+            if r.exec() == QDialog.Accepted and r.chosen():
+                _download(main, svc, r.chosen().url, current_playlist, song, rest)
+            return
         names = [p.name for p in svc.playlists()]
         summary = "\n".join(l.replace("**", "").replace("`", "") for l in svc.describe(prop, limit=500))
         suggested = svc.suggested_playlist_name(prop)

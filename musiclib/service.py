@@ -334,14 +334,20 @@ class MusicService:
                 todo.append(e)
         if todo:
             files, errors = dl.download([e.url for e in todo], staging, tools, progress=say)
-            prop.failed = errors
+            titles = {e.id: e.title for e in todo}
+            prop.failed = [dl.Problem.make(f"“{titles[p.video_id]}”: {p}", p.kind, p.video_id)
+                           if len(todo) > 1 and getattr(p, "video_id", "") in titles else p for p in errors]
             prop.item_ids = {norm_path(f.path): f.video_id for f in files}
             if files:
                 say("Checking for songs you already have…")
                 prop.items = analyse_imports(lib, [f.path for f in files], library_dir=self.library_dir)
         if not prop.items and not prop.have:
             shutil.rmtree(long_path(staging), ignore_errors=True)
-            raise dl.DownloadError("Nothing could be downloaded.\n" + "\n".join(prop.failed[:3]))
+            err = dl.DownloadError("Nothing could be downloaded.\n" + "\n".join(prop.failed[:3]))
+            err.problems = [p for p in prop.failed if isinstance(p, dl.Problem)]
+            if len(todo) == 1:
+                err.song = f"{todo[0].artist} {todo[0].title}".strip()      # to look for other versions
+            raise err
         with self._lock:
             self.proposals[pid] = prop
         return prop
@@ -384,7 +390,10 @@ class MusicService:
         for i, s in enumerate(prop.songs, 1):
             name = f"**{i}.** {s.entry.title[:60]}" + (f" – {s.entry.artist[:40]}" if s.entry.artist else "")
             if s.entry.id not in paths:
-                lines.append(f"⚠️ {name}: couldn't be downloaded")
+                why = next((p.kind for p in prop.failed if getattr(p, "video_id", "") == s.entry.id), "")
+                lines.append(f"⚠️ {name}: " + {dl.AGE: "that version is age-restricted",
+                                               dl.BOT: "blocked by YouTube's bot check"}.get(
+                                                   why, "couldn't be downloaded"))
                 continue
             to = ", ".join(r.name + (" (new)" if r.path is None else "") for r in s.playlists)
             to = f"**{to[:90]}{'…' if len(to) > 90 else ''}**" if to else "*library only*"

@@ -1560,5 +1560,107 @@ class PlayQueueTests(unittest.TestCase):
             PlayQueue.from_dict({**q.to_dict(), "index": 99})
 
 
+class RefusedVersionTests(unittest.TestCase):
+    """YouTube refuses one version of a song (age limit, bot check): say why and offer the others."""
+    setUp = ServiceTests.setUp
+    tearDown = ServiceTests.tearDown
+    _probe = ServiceTests._probe
+    _svc = ServiceTests._svc
+    AGE = "ERROR: [youtube] %s: Sign in to confirm your age. This video may be inappropriate for some users."
+    BOT = "ERROR: [youtube] %s: Sign in to confirm you’re not a bot. Use --cookies"
+
+    def _download(self, urls, out_dir, tools, progress=None, timeout=3600):
+        ok = [u for u in urls if u.rsplit("=", 1)[1] not in self.refuse]
+        files, _ = ServiceTests._download(self, ok, out_dir, tools, progress)
+        return files, [dl._explain(self.refuse[v] % v) for v in (u.rsplit("=", 1)[1] for u in urls) if v in self.refuse]
+
+    def _results(self, *ids):
+        return [dl.SearchResult(i, self.fake_videos[i]["title"], "Toño Rosario", 6,
+                                f"https://www.youtube.com/watch?v={i}") for i in ids]
+
+    def _run(self, go, search=None):
+        from musiclib import bot as botmod
+        A, B, C = "A" * 11, "B" * 11, "C" * 11
+        self.fake_videos = {i: {"title": f"Kulikitaka {i[0]}", "artist": "Toño Rosario"} for i in (A, B, C)}
+        self.searched = []
+
+        def fake_search(query, tools, limit=5, timeout=90):
+            self.searched.append(query)
+            return self._results(A, B, C)
+
+        async def outer():
+            b = botmod.MusicBot({"library_root": self.root, "owner_id": 1, "channel_id": 2}, True)
+            b.service = self._svc()
+            ch = FakeChannel()
+            send = ch.send
+
+            async def with_channel(content=None, **k):
+                m = await send(content, **k)
+                m.channel = ch
+                return m
+            ch.send = with_channel
+            with mock.patch.object(dl, "search", fake_search):
+                await go(b, ch, botmod, A, B, C)
+            await b.close()
+        asyncio.run(outer())
+
+    def _pick(self, view, i, ch):
+        view.pick._values = [str(i)]
+        return view._picked(FakeInteraction(ch))
+
+    def test_reasons(self):
+        for text, kind in ((self.AGE % ("x" * 11), dl.AGE), (self.BOT % ("x" * 11), dl.BOT),
+                           ("ERROR: [youtube] xxxxxxxxxxx: The page is restricted in your country", "")):
+            p = dl._explain(text)
+            self.assertEqual((p.kind, p.video_id), (kind, "x" * 11))
+        self.assertIn("age-restricted", dl._explain(self.AGE % ("x" * 11)))
+        self.assertNotIn("few minutes", dl._explain(self.AGE % ("x" * 11)))
+        self.assertIn("bot check", dl._explain(self.BOT % ("x" * 11)))
+
+    def test_age_limit_offers_the_other_results_without_a_new_search(self):
+        async def go(b, ch, botmod, A, B, C):
+            self.refuse = {A: self.AGE}
+            await self._pick(botmod.SearchView(b, "kulikitaka", self._results(A, B, C), "Gym Mix"), 0, ch)
+            self.assertIn("age-restricted", ch.sent[0].last["content"])
+            offer = ch.sent[1].last["view"]
+            self.assertIn("age-restricted", ch.sent[1].last["content"])
+            self.assertEqual([r.id for r in offer.results], [B, C])
+            self.assertEqual((offer.playlist, self.searched), ("Gym Mix", []))
+            await self._pick(offer, 0, ch)                          # the next one works: the normal card
+            card = ch.sent[-1].last["view"]
+            self.assertIsInstance(card, botmod.ProposalView)
+            self.assertEqual([p.name for p in card.prop.playlists], ["Gym Mix"])
+        self._run(go)
+
+    def test_bot_check_keeps_the_same_one_last(self):
+        async def go(b, ch, botmod, A, B, C):
+            self.refuse = {A: self.BOT}
+            await self._pick(botmod.SearchView(b, "kulikitaka", self._results(A, B, C), ""), 0, ch)
+            self.assertEqual([r.id for r in ch.sent[1].last["view"].results], [B, C, A])
+            self.assertIn("same version again", ch.sent[1].last["content"])
+        self._run(go)
+
+    def test_a_pasted_link_searches_by_its_title(self):
+        async def go(b, ch, botmod, A, B, C):
+            self.refuse = {A: self.AGE}
+            await b.run_add(f"https://www.youtube.com/watch?v={A}", "", await ch.send("…"))
+            self.assertEqual(self.searched, ["Toño Rosario Kulikitaka A"])
+            self.assertEqual([r.id for r in ch.sent[1].last["view"].results], [B, C])
+        self._run(go)
+
+    def test_song_list_adds_the_rest_and_offers_versions_for_the_refused_one(self):
+        async def go(b, ch, botmod, A, B, C):
+            self.refuse = {A: self.AGE}
+            gym = b.service.exact_playlist("Gym Mix")
+            songs = [botmod.ListedSong("kuli", [gym], self._results(A, C), 0),
+                     botmod.ListedSong("other", [], self._results(B), 0)]
+            await botmod.SongListView(b, songs, [])._download(FakeInteraction(ch))
+            card, offer = ch.sent[0].last["view"], ch.sent[1].last["view"]
+            self.assertIn("that version is age-restricted", card.embed().description)
+            self.assertEqual(len(card.prop.items), 1)
+            self.assertEqual(([r.id for r in offer.results], offer.playlist), ([C], "Gym Mix"))
+        self._run(go)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -415,7 +415,7 @@ class SearchView(discord.ui.View):
         await interaction.response.edit_message(content=f"✅ Picked: **{r.title}**" +
                                                 (f" — {r.artist}" if r.artist else ""), view=None)
         status = await interaction.channel.send("⏳ Looking the song up…")
-        await self.bot.run_add(r.url, self.playlist, status)
+        await self.bot.run_add(r.url, self.playlist, status, self.query, self.results)
 
     async def _cancel(self, interaction: discord.Interaction):
         self.stop()
@@ -547,7 +547,7 @@ class SongListView(discord.ui.View):
         status = await interaction.channel.send("⏳ Getting ready to download…")
         picks = [SongPick(dl.Entry(s.chosen.id, s.chosen.title, s.chosen.artist, s.chosen.duration, s.chosen.url),
                           list(s.playlists)) for s in self.songs if s.chosen]
-        await self.bot.run_songs(picks, self.close, status)
+        await self.bot.run_songs(picks, self.close, status, self.songs)
 
     async def _cancel(self, interaction: discord.Interaction):
         self.stop()
@@ -900,8 +900,35 @@ class MusicBot(discord.Client):
         await status.edit(content="\n".join(notes)[:1900], embed=view.embed(), view=view)
         view.message = status
 
-    async def run_songs(self, picks: list[SongPick], close: list[PlaylistRef], status: discord.Message):
-        await self._download_and_ask(lambda progress: self.service.prepare_songs(picks, progress), close, "", status)
+    async def run_songs(self, picks: list[SongPick], close: list[PlaylistRef], status: discord.Message,
+                        listed: list[ListedSong] | None = None):
+        refused, _ = await self._download_and_ask(lambda progress: self.service.prepare_songs(picks, progress),
+                                                  close, "", status)
+        by_id = {p.video_id: p for p in refused}
+        again = [s for s in listed or [] if s.chosen and s.chosen.id in by_id]
+        for s in again[:5]:
+            await self.offer_versions(by_id[s.chosen.id], s.query, s.results,
+                                      ", ".join(p.name for p in s.playlists), status.channel)
+
+    async def offer_versions(self, problem: dl.Problem, query: str, results: list, playlist: str, channel):
+        """YouTube refused one version of a song: let the owner pick another (nothing is picked for them)."""
+        rest = dl.other_versions(results, problem)
+        if not rest and query:
+            try:
+                tools = await asyncio.to_thread(self.service.tools)
+                rest = dl.other_versions(await asyncio.to_thread(dl.search, query, tools), problem)
+            except Exception as e:
+                log.warning("no other versions: %s", e)
+        if not rest:
+            await channel.send("I found no other version to offer. Try `/search` with the song and artist, "
+                               "adding “audio” or “lyrics”.")
+            return
+        view = SearchView(self, query, rest, playlist)
+        why = "is age-restricted" if problem.kind == dl.AGE else "was blocked by YouTube's bot check"
+        text = f"🔁 That version of **{query[:150]}** {why}. Pick another one:"
+        if rest[-1].id == problem.video_id:
+            text += "\n(The last one is the same version again, for trying later.)"
+        view.message = await channel.send(text, embed=view.embed(), view=view)
 
     async def run_search(self, query: str, playlist: str, channel):
         status = await channel.send(f"🔍 Searching for **{query[:200]}**…")
@@ -919,14 +946,20 @@ class MusicBot(discord.Client):
         await status.edit(content="Pick the right one below:", embed=view.embed(), view=view)
         view.message = status
 
-    async def run_add(self, text: str, playlist_name: str, status: discord.Message | discord.WebhookMessage):
+    async def run_add(self, text: str, playlist_name: str, status: discord.Message | discord.WebhookMessage,
+                      query: str = "", results: list | None = None):
         svc = self.service
         refs, close, notes = svc.resolve_playlists(playlist_name)
-        await self._download_and_ask(lambda progress: svc.prepare(text, refs, progress), close,
-                                     "\n".join(notes)[:1000], status)
+        refused, song = await self._download_and_ask(lambda progress: svc.prepare(text, refs, progress), close,
+                                                     "\n".join(notes)[:1000], status)
+        link = dl.parse_link(text)
+        if refused and link and link.kind == "video" and (query or song):
+            refused[0].video_id = refused[0].video_id or link.video_id
+            await self.offer_versions(refused[0], query or song, results or [], playlist_name, status.channel)
 
     async def _download_and_ask(self, prepare, close: list[PlaylistRef], note: str, status):
-        """Download (showing progress), then show the card where the owner chooses playlists and confirms."""
+        """Download (showing progress), then show the card where the owner chooses playlists and confirms.
+        Returns the videos YouTube refused, and (for a single song that failed) its name."""
         svc = self.service
         loop = asyncio.get_running_loop()
         last = {"t": 0.0, "msg": ""}
@@ -945,11 +978,11 @@ class MusicBot(discord.Client):
                 prop = await asyncio.to_thread(prepare, progress)
         except dl.DownloadError as e:
             await status.edit(content=f"⚠️ {str(e)[:1800]}")
-            return
+            return dl.problems_of(e), getattr(e, "song", "")
         except Exception as e:
             log.exception("prepare failed")
             await status.edit(content=f"⚠️ Something went wrong: {type(e).__name__}: {str(e)[:1500]}")
-            return
+            return [], ""
         view = ProposalView(self, prop, close)
         if prop.songs:
             if not all(s.playlists for s in prop.songs):
@@ -962,6 +995,7 @@ class MusicBot(discord.Client):
             note = (note + "\n" if note else "") + ask
         await status.edit(content=note or None, embed=view.embed(), view=view)
         view.message = status if isinstance(status, discord.Message) else None
+        return [p for p in prop.failed if getattr(p, "kind", "")], ""
 
 
 def register_commands(bot: MusicBot):

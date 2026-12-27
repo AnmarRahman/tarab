@@ -182,17 +182,57 @@ def _base_args(tools: Tools) -> list[str]:
     return a
 
 
-def _explain(err: str) -> str:
+AGE, BOT = "age", "bot"      # why YouTube refused one version of a song: another version may work
+
+
+class Problem(str):
+    """What went wrong, in plain words. kind: AGE, BOT or "" (anything else)."""
+    kind = ""
+    video_id = ""
+
+    @classmethod
+    def make(cls, text: str, kind: str = "", video_id: str = "") -> "Problem":
+        p = cls(text)
+        p.kind, p.video_id = kind, video_id
+        return p
+
+
+def problems_of(e: Exception) -> list[Problem]:
+    """The videos YouTube refused (age limit or bot check), from a DownloadError."""
+    found = getattr(e, "problems", None) or [a for a in e.args if isinstance(a, Problem)]
+    return [p for p in found if p.kind]
+
+
+def other_versions(results: list[SearchResult], problem: Problem) -> list[SearchResult]:
+    """The search results without the refused one. After a bot check it stays, last: that is often random."""
+    rest = [r for r in results if r.id != problem.video_id]
+    return rest + [r for r in results if r.id == problem.video_id] if problem.kind == BOT and rest else rest
+
+
+def _explain(err: str) -> Problem:
+    low = err.lower()
+    vid = re.search(r"\[youtube[^\]]*\] ([\w-]{11}):", err)
+    kind = ""
+    if "confirm your age" in low or "age-restricted" in low or "inappropriate for some users" in low:
+        kind = AGE
+    elif "not a bot" in low or "sign in to confirm" in low:
+        kind = BOT
+    return Problem.make(_explain_text(err, kind), kind, vid.group(1) if vid else "")
+
+
+def _explain_text(err: str, kind: str) -> str:
     e = err.strip()
     low = e.lower()
-    if "sign in to confirm" in low or "not a bot" in low:
-        return "YouTube asked for a sign-in check (bot protection). Try again later."
+    if kind == AGE:
+        return ("That version is age-restricted: YouTube only gives it to signed-in adults, so trying again "
+                "won't help. Another version of the song often works.")
+    if kind == BOT:
+        return ("YouTube's bot check blocked that one. It's often random: another version may work right away, "
+                "or try the same one again in a few minutes.")
     if "private video" in low:
         return "That video is private."
     if "video unavailable" in low or "is not available" in low:
         return "That video is unavailable (removed, or blocked in your country)."
-    if "age" in low and "restrict" in low:
-        return "That video is age-restricted, so it can't be downloaded without signing in."
     if "unsupported url" in low:
         return "That link isn't a YouTube video or playlist."
     lines = [l for l in e.splitlines() if l.startswith("ERROR")] or e.splitlines()[-3:]
