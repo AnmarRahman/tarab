@@ -91,6 +91,8 @@ In `#music`:
 - **Several playlists at once:** tick as many as you like in the menus (and add new ones with
   **➕ New playlist**), or type them separated by commas: `playlist: Gym Mix, Road Trip`. One **Add**
   puts the song in all of them, and one `/undo` takes it out again.
+- **Wrong or messy name?** Press **✏️ Rename song** on the card before **Add** to correct the title, artist
+  and album (with several songs, pick which one first).
 - **Links to YouTube playlists and albums** work too (up to 500 songs; songs you already have are
   not downloaded again). Everything is downloaded first; then the bot asks where the songs go: pick
   an existing playlist from the menu, press **➕ New playlist** (it suggests the YouTube playlist's

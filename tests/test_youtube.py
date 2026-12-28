@@ -1662,5 +1662,83 @@ class RefusedVersionTests(unittest.TestCase):
         self._run(go)
 
 
+class RenameSongTests(unittest.TestCase):
+    """The Rename song button on the card, before anything is added."""
+    setUp = ServiceTests.setUp
+    tearDown = ServiceTests.tearDown
+    _probe = ServiceTests._probe
+    _download = ServiceTests._download
+    _svc = ServiceTests._svc
+    _names = SeveralPlaylistsTests._names
+
+    def _card(self, go):
+        from musiclib import bot as botmod
+        self.fake_videos = {"A" * 11: {"title": "TOÑO ROSARIO KULIKITAKA (2003) L.R.E.", "channel": "LARADIO"},
+                            "B" * 11: {"title": "Song B", "artist": "Band B"}}
+
+        async def outer():
+            b = botmod.MusicBot({"library_root": self.root, "owner_id": 1, "channel_id": 2}, True)
+            b.service = self._svc()
+
+            async def after(playlists=None):
+                return ""
+            b.jellyfin_after_change = after
+            await go(b, FakeChannel())
+            await b.close()
+        asyncio.run(outer())
+
+    async def _fill(self, modal, title, artist, album=None):
+        modal.song._value, modal.artist._value = title, artist
+        modal.album._value = modal.album.default if album is None else album
+        it = FakeInteraction()
+        await modal.on_submit(it)
+        return it.edits[-1]
+
+    def test_one_song_renamed_then_added(self):
+        async def go(b, ch):
+            status = await ch.send("…")
+            await b.run_add("https://www.youtube.com/watch?v=" + "A" * 11, "Gym Mix", status)
+            card = status.last["view"]
+            it = FakeInteraction()
+            await card._rename(it)
+            self.assertEqual(it.modal.song.default, "TOÑO ROSARIO KULIKITAKA (2003) L.R.E.")
+            shown = await self._fill(it.modal, "  كوليكيتاكا /  Kulikitaka ", "Toño Rosario")
+            self.assertIs(shown["view"], card)
+            self.assertIn("Renamed to **كوليكيتاكا / Kulikitaka** — Toño Rosario", shown["content"])
+            self.assertIn("Toño Rosario – كوليكيتاكا / Kulikitaka", shown["embed"].description)
+            bad = await self._fill(it.modal, "   ", "x")
+            self.assertIn("needs a title", bad["content"])
+            await card._add(FakeInteraction())
+        self._card(go)
+        lib = scan(self.root)
+        t = next(t for t in lib.tracks.values() if "Kulikitaka" in (t.title or ""))
+        self.assertEqual((t.title, t.artist, t.album), ("كوليكيتاكا / Kulikitaka", "Toño Rosario",
+                                                        "كوليكيتاكا / Kulikitaka"))
+        self.assertEqual(t.youtube_id, "A" * 11)            # still recognised as the same video
+        self.assertIn("Kulikitaka", self._names("Gym Mix")[-1])
+
+    def test_several_songs_pick_which(self):
+        async def go(b, ch):
+            status = await ch.send("…")
+            await b.run_add("https://www.youtube.com/playlist?list=PL1234567890", "", status)
+            card = status.last["view"]
+            it = FakeInteraction()
+            await card._rename(it)
+            picker = it.edits[-1]["view"]
+            sel = picker.children[0]
+            n = next(o.value for o in sel.options if "Song B" in o.label)
+            sel._values = [n]
+            it = FakeInteraction()
+            await sel.callback(it)
+            shown = await self._fill(it.modal, "Better Name", "Band B", "The Album")
+            self.assertIn("Band B – Better Name", shown["embed"].description)
+            self.assertIn("TOÑO ROSARIO KULIKITAKA", shown["embed"].description)
+            self.assertEqual({i.track.album for i in card.prop.items if i.track.title == "Better Name"}, {"The Album"})
+            b.service.cancel(card.prop.id)
+            late = await self._fill(it.modal, "Too Late", "x")
+            self.assertIn("no longer waiting", late["content"])
+        self._card(go)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -109,6 +109,10 @@ class ProposalView(discord.ui.View):
         self.add_item(self.add_btn)
         self.add_item(self.new_btn)
         self.add_item(self.clear_btn)
+        self.rename_btn = discord.ui.Button(label="Rename song", style=discord.ButtonStyle.secondary, emoji="✏️",
+                                            row=4, disabled=not prop.items)
+        self.rename_btn.callback = self._rename
+        self.add_item(self.rename_btn)
         self.add_item(self.cancel_btn)
         self._sync()
 
@@ -184,6 +188,41 @@ class ProposalView(discord.ui.View):
             h.playlists = []
         self._sync()
         await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    async def _rename(self, interaction: discord.Interaction):
+        if len(self.prop.items) == 1:
+            return await interaction.response.send_modal(self._rename_form(self.prop.items[0]))
+        # several songs: the card's menus make room for a list of them, until one is renamed or Back is pressed
+        await interaction.response.edit_message(content="✏️ Which song do you want to rename?",
+                                                view=RenamePicker(self))
+
+    def _rename_form(self, item) -> discord.ui.Modal:
+        view, t = self, item.track
+
+        class RenameModal(discord.ui.Modal, title="Rename song"):
+            song = discord.ui.TextInput(label="Title", default=(t.title or "")[:200], max_length=200)
+            artist = discord.ui.TextInput(label="Artist", default=(t.artist or "")[:200] or None, max_length=200,
+                                          required=False)
+            album = discord.ui.TextInput(label="Album", default=(t.album or "")[:200] or None, max_length=200,
+                                         required=False)
+
+            async def on_submit(self, modal_interaction: discord.Interaction):
+                await modal_interaction.response.defer()
+                try:
+                    it = await asyncio.to_thread(view.bot.service.rename_download, view.prop, item.src,
+                                                 str(self.song.value), str(self.artist.value), str(self.album.value))
+                    n = it.track
+                    note = f"✏️ Renamed to **{n.title}**" + (f" — {n.artist}" if n.artist else "") + "."
+                except dl.DownloadError as e:
+                    note = f"⚠️ {e}"
+                except Exception as e:
+                    log.exception("rename failed")
+                    note = f"⚠️ The name wasn't changed: {type(e).__name__}: {str(e)[:500]}"
+                if view.is_finished():      # added or cancelled meanwhile
+                    return await modal_interaction.followup.send(note, ephemeral=True)
+                await modal_interaction.edit_original_response(content=note, embed=view.embed(), view=view)
+
+        return RenameModal()
 
     def _finish(self):
         for c in self.children:
@@ -284,6 +323,36 @@ class ProposalView(discord.ui.View):
                 await self.message.edit(content="⌛ Expired, nothing was changed. Send the link again.", view=None)
             except discord.HTTPException:
                 pass
+
+
+class RenamePicker(discord.ui.View):
+    """Several songs were downloaded: which one gets a new name?"""
+
+    def __init__(self, card: ProposalView):
+        super().__init__(timeout=VIEW_TIMEOUT)
+        self.card = card
+        self.interaction_check = card.interaction_check
+        items = card.prop.items[:100]           # Discord: 4 menus of 25
+        for row, at in enumerate(range(0, len(items), 25)):
+            part = items[at:at + 25]
+            sel = discord.ui.Select(row=row, placeholder=f"Songs {at + 1} to {at + len(part)}…", options=[
+                discord.SelectOption(label=f"{at + i}. {it.track.title or os.path.basename(it.src)}"[:100],
+                                     value=str(at + i - 1), description=(it.track.artist or "")[:100] or None)
+                for i, it in enumerate(part, 1)])
+            sel.callback = self._make_pick(sel, items)
+            self.add_item(sel)
+        back = discord.ui.Button(label="Back", emoji="↩️", row=4)
+        back.callback = self._back
+        self.add_item(back)
+
+    def _make_pick(self, sel, items):
+        async def cb(interaction: discord.Interaction):
+            await interaction.response.send_modal(self.card._rename_form(items[int(sel.values[0])]))
+        return cb
+
+    async def _back(self, interaction: discord.Interaction):
+        self.stop()
+        await interaction.response.edit_message(content=None, embed=self.card.embed(), view=self.card)
 
 
 class RemoveView(discord.ui.View):

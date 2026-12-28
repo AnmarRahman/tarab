@@ -448,6 +448,21 @@ def tag_file(path: str, meta: dict) -> None:
     f.save()
 
 
+def rename_file(path: str, title: str, artist: str, album: str) -> None:
+    """New title, artist and album for a file this app just downloaded (its cover and the rest stay)."""
+    from mutagen.mp4 import MP4
+    f = MP4(path)
+    if f.tags is None:
+        f.add_tags()
+    for key, value in (("\xa9nam", title), ("\xa9ART", artist), ("aART", primary_artist(artist) or artist),
+                       ("\xa9alb", album)):
+        if value:
+            f.tags[key] = [value]
+        else:
+            f.tags.pop(key, None)
+    f.save()
+
+
 @dataclass
 class Downloaded:
     path: str

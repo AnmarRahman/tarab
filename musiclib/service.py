@@ -611,6 +611,27 @@ class MusicService:
             self.rescan()
             return jid, plan
 
+    def rename_download(self, prop: Proposal, src: str, title: str, artist: str, album: str) -> ImportItem:
+        """Correct a downloaded song's name before it is added, then check again whether you already have it."""
+        title, artist, album = (" ".join(x.split()) for x in (title, artist, album))
+        if not title:
+            raise dl.DownloadError("The song needs a title.")
+        with self._lock:
+            old = next((it for it in prop.items if norm_path(it.src) == norm_path(src)), None)
+            if prop.done or not old or not os.path.exists(long_path(src)):
+                raise dl.DownloadError("That download is no longer waiting to be added.")
+            if album == (old.track.album or "") == (old.track.title or ""):
+                album = title           # a single: its album is named after the song
+            dl.rename_file(src, title, artist, album or title)
+            prop.items = analyse_imports(self.library(), [it.src for it in prop.items], library_dir=self.library_dir)
+            vid = prop.item_ids.get(norm_path(src))
+            for s in prop.songs:
+                if s.entry.id == vid:
+                    s.entry.title, s.entry.artist = title, artist
+            if prop.link.kind == "video":
+                prop.title = title
+            return next(it for it in prop.items if norm_path(it.src) == norm_path(src))
+
     def cancel(self, pid: str) -> None:
         with self._lock:
             prop = self.proposals.get(pid)
