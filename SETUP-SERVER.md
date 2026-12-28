@@ -67,7 +67,7 @@ In `#music`:
 
 - **Type a song name** (add the artist for a better match), e.g. `tems higher`, or use
   `/search query:… playlist:…`. The bot lists the best YouTube Music match first (🎵, clean tags), then
-  more YouTube results (▶). Pick one from the menu and it continues like a pasted link.
+  more YouTube results (▶) and SoundCloud (☁, often remixes and edits). Pick one from the menu and it continues like a pasted link.
 
 - **Several songs in one message** (up to 20): one per line, names or links. To send a song to its own
   playlists, add them after a `>`:
@@ -93,6 +93,8 @@ In `#music`:
   puts the song in all of them, and one `/undo` takes it out again.
 - **Wrong or messy name?** Press **✏️ Rename song** on the card before **Add** to correct the title, artist
   and album (with several songs, pick which one first).
+- **SoundCloud links** work like YouTube links: a track, a playlist (`/sets/…`) or the app's Share link.
+  Copy-protected tracks and 30-second previews are refused, and the bot offers other versions.
 - **Links to YouTube playlists and albums** work too (up to 500 songs; songs you already have are
   not downloaded again). Everything is downloaded first; then the bot asks where the songs go: pick
   an existing playlist from the menu, press **➕ New playlist** (it suggests the YouTube playlist's

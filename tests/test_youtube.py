@@ -1740,5 +1740,84 @@ class RenameSongTests(unittest.TestCase):
         self._card(go)
 
 
+class SoundCloudTests(unittest.TestCase):
+    TOOLS = dl.Tools("yt-dlp.exe", "ffmpeg.exe", "deno", "deno.exe")
+
+    def test_links(self):
+        l = dl.parse_link("https://m.soundcloud.com/some-one/my_great-song?si=abc&utm_source=x Gym Mix")
+        self.assertEqual((l.url, l.kind, l.rest, l.name),
+                         ("https://soundcloud.com/some-one/my_great-song", "video", "Gym Mix", "my great song"))
+        self.assertEqual(dl.parse_link("https://soundcloud.com/a/b/s-XyZ").url, "https://soundcloud.com/a/b/s-XyZ")
+        self.assertEqual(dl.parse_link("https://soundcloud.com/a/sets/mix?si=1").kind, "playlist")
+        for no in ("https://soundcloud.com/a", "https://soundcloud.com/a/likes", "https://soundcloud.com/discover/x",
+                   "https://soundcloud.com/a/sets", "https://evil.example/soundcloud.com/a/b"):
+            self.assertIsNone(dl.parse_link(no), no)
+
+    def test_share_link_only_leads_to_soundcloud(self):
+        for real, ok in (("https://soundcloud.com/a/sets/mix?x=1", True), ("https://evil.example/a/b", False),
+                         ("https://www.youtube.com/watch?v=AAAAAAAAAAA", False)):
+            r = mock.MagicMock()
+            r.__enter__.return_value.geturl.return_value = real
+            link = dl.parse_link("https://on.soundcloud.com/AbC12")
+            with mock.patch("musiclib.net.urlopen", return_value=r):
+                if ok:
+                    dl._follow_short(link)
+                    self.assertEqual((link.url, link.kind), ("https://soundcloud.com/a/sets/mix", "playlist"))
+                else:
+                    self.assertRaises(dl.DownloadError, dl._follow_short, link)
+
+    def _search(self, cloud, youtube_ok=True):
+        import json as _json
+
+        def run(args, timeout=None, on_line=None):
+            if args[-1].startswith("scsearch"):
+                if isinstance(cloud, Exception):
+                    raise cloud
+                return 0, _json.dumps({"entries": cloud}), ""
+            if args[-1].startswith("ytsearch") and youtube_ok:
+                return 0, _json.dumps({"entries": [{"id": "AAAAAAAAAAA", "title": "Song"}]}), ""
+            return 1, "", "ERROR: nope"
+        with mock.patch.object(dl, "_run", run):
+            return dl.search("song", self.TOOLS)
+
+    def test_search_lists_soundcloud_last_and_survives_without_it(self):
+        sc = [{"id": "123", "title": "Song (Remix)", "uploader": "DJ", "duration": 61.5,
+               "webpage_url": "https://soundcloud.com/dj/song-remix"}]
+        res = self._search(sc)
+        self.assertEqual([(r.id, r.source, r.mark) for r in res],
+                         [("AAAAAAAAAAA", "YouTube", "▶️"), ("sc:123", "SoundCloud", "☁️")])
+        self.assertEqual(dl.parse_link(res[1].url).kind, "video")
+        self.assertEqual([r.id for r in self._search([])], ["AAAAAAAAAAA"])
+        import subprocess
+        slow = subprocess.TimeoutExpired("yt-dlp", 30)
+        self.assertEqual([r.id for r in self._search(slow)], ["AAAAAAAAAAA"])
+        self.assertEqual([r.id for r in self._search(sc, youtube_ok=False)], ["sc:123"])
+
+    def test_refusals(self):
+        p = dl._explain("ERROR: [soundcloud] 1449081418: This video is DRM protected")
+        self.assertEqual((p.kind, p.video_id), (dl.LOCKED, "sc:1449081418"))
+        self.assertIn("copy-protected", p)
+        p = dl._explain("ERROR: [soundcloud] 5: Requested format is not available. Use --list-formats")
+        self.assertEqual(p.kind, dl.LOCKED)
+        self.assertIn("preview", p)
+        keep = [dl.SearchResult("sc:5", "x", "", 0, ""), dl.SearchResult("AAAAAAAAAAA", "y", "", 0, "")]
+        self.assertEqual([r.id for r in dl.other_versions(keep, p)], ["AAAAAAAAAAA"])
+
+    def test_playlist_names_and_metadata(self):
+        import json as _json
+        d = {"_type": "playlist", "title": "Mix", "entries": [
+            {"id": "1", "ie_key": "Soundcloud", "url": "https://soundcloud.com/a/first-song"},
+            {"id": "2", "ie_key": "Soundcloud", "url": "https://api-v2.soundcloud.com/tracks/2"}]}
+        with mock.patch.object(dl, "_run", return_value=(0, _json.dumps(d), "")):
+            pr = dl.probe(dl.parse_link("https://soundcloud.com/a/sets/mix"), self.TOOLS)
+        self.assertEqual([(e.id, e.title) for e in pr.entries], [("sc:1", "first song"), ("sc:2", "a SoundCloud track")])
+        m = dl.clean_metadata({"id": "9", "extractor_key": "Soundcloud", "title": "فيروز - نسّم علينا", "uploader": "x",
+                               "track": "فيروز - نسّم علينا", "webpage_url": "https://soundcloud.com/x/y"})
+        self.assertEqual((m["artist"], m["title"]), ("فيروز", "نسّم علينا"))
+        from musiclib.tags import SOUNDCLOUD_RE, YOUTUBE_RE
+        self.assertEqual(SOUNDCLOUD_RE.search(m["url"]).group(1), "9")      # recognised when sent again
+        self.assertIsNone(YOUTUBE_RE.search(m["url"]))
+
+
 if __name__ == "__main__":
     unittest.main()

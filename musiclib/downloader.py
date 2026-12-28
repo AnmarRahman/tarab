@@ -27,6 +27,10 @@ from .util import primary_artist
 
 YT_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be",
             "www.youtu.be"}
+SC_HOSTS = {"soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"}
+SC_SHORT = "on.soundcloud.com"          # the app's Share links: they lead to the real one
+_SC_PAGES = {"discover", "search", "you", "stream", "charts", "upload", "settings", "pages", "library", "messages"}
+MARKS = {"YouTube Music": "🎵", "SoundCloud": "☁️"}      # anything else: ▶️
 URL_RE = re.compile(r"https?://[^\s<>]+", re.I)
 MAX_PLAYLIST_ITEMS = 500
 
@@ -44,15 +48,52 @@ class Link:
     kind: str             # "video" or "playlist"
     video_id: str = ""
     rest: str = ""        # text typed after the link (e.g. a playlist name)
+    name: str = ""        # the song's name as far as the link itself tells (SoundCloud)
+
+
+def _soundcloud_link(u, rest: str) -> Link | None:
+    if (u.hostname or "").lower() == SC_SHORT:
+        return Link(f"https://{SC_SHORT}/{u.path.strip('/')}", "video", "", rest) if u.path.strip("/") else None
+    p = [x for x in u.path.split("/") if x]
+    if len(p) < 2 or p[0].lower() in _SC_PAGES:
+        return None
+    if p[1] == "sets":
+        return Link("https://soundcloud.com/" + "/".join(p[:4]), "playlist", "", rest) if len(p) > 2 else None
+    if p[1] in ("tracks", "albums", "likes", "reposts", "popular-tracks", "followers", "following", "comments"):
+        return None
+    secret = [x for x in p[2:3] if x.startswith("s-")]          # a private track shared by link
+    return Link("https://soundcloud.com/" + "/".join(p[:2] + secret), "video", "", rest,
+                " ".join(re.split(r"[-_]+", p[1])))
+
+
+def _follow_short(link: Link) -> None:
+    """on.soundcloud.com/abc -> the track or playlist it leads to."""
+    from .net import urlopen
+    try:
+        with urlopen(link.url, timeout=20) as r:
+            real = parse_link(r.geturl())
+    except OSError:
+        real = None
+    if not real or "://soundcloud.com/" not in real.url:
+        raise DownloadError("That SoundCloud link doesn't lead to a track or playlist.")
+    link.url, link.kind, link.name = real.url, real.kind, real.name
+
+
+def track_id(d: dict) -> str:
+    """YouTube's video id, or sc:<number> for SoundCloud."""
+    where = str(d.get("extractor_key") or d.get("ie_key") or d.get("extractor") or "").lower()
+    return ("sc:" if where.startswith("soundcloud") else "") + str(d.get("id") or "")
 
 
 def parse_link(text: str) -> Link | None:
-    """First YouTube / YouTube Music link in the text, or None."""
+    """First YouTube, YouTube Music or SoundCloud link in the text, or None."""
     m = URL_RE.search(text or "")
     while m:
         raw = m.group(0).rstrip(".,;)>]")
         u = urlparse(raw)
         host = (u.hostname or "").lower()
+        if host in SC_HOSTS or host == SC_SHORT:
+            return _soundcloud_link(u, text[m.end():].strip())
         if host in YT_HOSTS:
             rest = text[m.end():].strip()
             q = parse_qs(u.query)
@@ -182,11 +223,11 @@ def _base_args(tools: Tools) -> list[str]:
     return a
 
 
-AGE, BOT = "age", "bot"      # why YouTube refused one version of a song: another version may work
+AGE, BOT, LOCKED = "age", "bot", "locked"      # why one version of a song was refused: another may work
 
 
 class Problem(str):
-    """What went wrong, in plain words. kind: AGE, BOT or "" (anything else)."""
+    """What went wrong, in plain words. kind: AGE, BOT, LOCKED or "" (anything else)."""
     kind = ""
     video_id = ""
 
@@ -198,7 +239,7 @@ class Problem(str):
 
 
 def problems_of(e: Exception) -> list[Problem]:
-    """The videos YouTube refused (age limit or bot check), from a DownloadError."""
+    """The songs that were refused (age limit, bot check, copy protection), from a DownloadError."""
     found = getattr(e, "problems", None) or [a for a in e.args if isinstance(a, Problem)]
     return [p for p in found if p.kind]
 
@@ -212,6 +253,12 @@ def other_versions(results: list[SearchResult], problem: Problem) -> list[Search
 def _explain(err: str) -> Problem:
     low = err.lower()
     vid = re.search(r"\[youtube[^\]]*\] ([\w-]{11}):", err)
+    if not vid:
+        vid = re.search(r"\[(?:soundcloud[^\]]*)\] (\d+):", err)
+        if vid:
+            locked = "drm" in low or "requested format is not available" in low
+            return Problem.make(_explain_text(err, LOCKED if locked else ""), LOCKED if locked else "",
+                                "sc:" + vid.group(1))
     kind = ""
     if "confirm your age" in low or "age-restricted" in low or "inappropriate for some users" in low:
         kind = AGE
@@ -229,12 +276,18 @@ def _explain_text(err: str, kind: str) -> str:
     if kind == BOT:
         return ("YouTube's bot check blocked that one. It's often random: another version may work right away, "
                 "or try the same one again in a few minutes.")
+    if kind == LOCKED:
+        if "drm" in low:
+            return ("That SoundCloud track is copy-protected, so it can't be downloaded. Another version of the "
+                    "song often works.")
+        return ("SoundCloud only gives a short preview of that track (the full one needs a subscription). Another "
+                "version of the song often works.")
     if "private video" in low:
         return "That video is private."
     if "video unavailable" in low or "is not available" in low:
         return "That video is unavailable (removed, or blocked in your country)."
     if "unsupported url" in low:
-        return "That link isn't a YouTube video or playlist."
+        return "That link isn't a song or playlist."
     lines = [l for l in e.splitlines() if l.startswith("ERROR")] or e.splitlines()[-3:]
     return ("yt-dlp: " + " ".join(lines)[:400] +
             "\nIf this keeps happening, update yt-dlp (/update in Discord, or Update yt-dlp in the app).")
@@ -270,6 +323,8 @@ def probe(link: Link, tools: Tools, timeout: float = 120) -> Probe:
     """What the link contains (titles, ids), without downloading."""
     if not tools.ytdlp:
         raise DownloadError("yt-dlp is not installed.")
+    if SC_SHORT in link.url:
+        _follow_short(link)
     args = _base_args(tools) + ["-J", "--flat-playlist", "--playlist-items", f"1:{MAX_PLAYLIST_ITEMS + 1}"]
     if link.kind == "video":
         args.append("--no-playlist")
@@ -282,11 +337,15 @@ def probe(link: Link, tools: Tools, timeout: float = 120) -> Probe:
         for e in d.get("entries") or []:
             if not e or not e.get("id"):
                 continue
-            ents.append(Entry(e["id"], e.get("title") or e["id"], _entry_artist(e), float(e.get("duration") or 0),
-                              e.get("url") or f"https://www.youtube.com/watch?v={e['id']}"))
+            title = e.get("title")
+            if not title and track_id(e).startswith("sc:"):     # SoundCloud leaves most names out: use the link's
+                page = parse_link(e.get("url") or "")
+                title = page.name if page and page.name else "a SoundCloud track"
+            ents.append(Entry(track_id(e), title or e["id"], _entry_artist(e),
+                              float(e.get("duration") or 0), e.get("url") or f"https://www.youtube.com/watch?v={e['id']}"))
         trunc = len(ents) > MAX_PLAYLIST_ITEMS
         return Probe(d.get("title") or "playlist", "playlist", ents[:MAX_PLAYLIST_ITEMS], trunc)
-    e = Entry(d["id"], d.get("track") or d.get("title") or d["id"], _entry_artist(d), float(d.get("duration") or 0),
+    e = Entry(track_id(d), d.get("track") or d.get("title") or d["id"], _entry_artist(d), float(d.get("duration") or 0),
               d.get("webpage_url") or link.url)
     return Probe(e.title, "video", [e])
 
@@ -300,7 +359,11 @@ class SearchResult:
     duration: float
     url: str
     album: str = ""
-    source: str = "YouTube"       # "YouTube Music" (proper track, clean tags) or "YouTube" (a video)
+    source: str = "YouTube"       # "YouTube Music" (proper track, clean tags), "YouTube" (a video) or "SoundCloud"
+
+    @property
+    def mark(self) -> str:
+        return MARKS.get(self.source, "▶️")
 
     def label(self) -> str:
         bits = [self.title]
@@ -311,6 +374,9 @@ class SearchResult:
         return " — ".join(bits) + (f"  ({fmt_secs(self.duration)})" if self.duration else "")
 
 
+SC_RESULTS = 4
+
+
 def fmt_secs(sec: float) -> str:
     s = int(sec or 0)
     return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
@@ -318,8 +384,8 @@ def fmt_secs(sec: float) -> str:
 
 def search(query: str, tools: Tools, limit: int = 5, timeout: float = 90) -> list[SearchResult]:
     """Find songs by name: the best YouTube Music match (with artist, album and length), then more
-    YouTube results. Only the first match is looked up in detail: asking YouTube for many full details
-    at once triggers its 'sign in to confirm you're not a bot' check."""
+    YouTube results, then SoundCloud. Only the first match is looked up in detail: asking YouTube for
+    many full details at once triggers its 'sign in to confirm you're not a bot' check."""
     query = " ".join((query or "").split())
     if not query:
         raise DownloadError("Type the name of a song (and the artist, for a better match).")
@@ -329,6 +395,7 @@ def search(query: str, tools: Tools, limit: int = 5, timeout: float = 90) -> lis
     import urllib.parse
     out_music: list[SearchResult] = []
     out_video: list[SearchResult] = []
+    out_cloud: list[SearchResult] = []
     errors: list[str] = []
 
     def music():
@@ -363,7 +430,20 @@ def search(query: str, tools: Tools, limit: int = 5, timeout: float = 90) -> lis
                                               e.get("channel") or e.get("uploader") or "", float(e.get("duration") or 0),
                                               f"https://www.youtube.com/watch?v={e['id']}"))
 
-    ts = [threading.Thread(target=music, daemon=True), threading.Thread(target=videos, daemon=True)]
+    def cloud():        # an extra: without it, the search still works
+        try:
+            _code, out, _err = _run(_base_args(tools) + ["-J", "--flat-playlist", "--",
+                                                         f"scsearch{SC_RESULTS}:{query}"], timeout=min(timeout, 30))
+            ents = json.loads(out).get("entries") or []
+        except (ValueError, OSError, subprocess.SubprocessError):
+            return
+        for e in ents:
+            if e and e.get("id") and e.get("webpage_url"):
+                out_cloud.append(SearchResult("sc:" + str(e["id"]), e.get("title") or str(e["id"]),
+                                              e.get("uploader") or "", float(e.get("duration") or 0),
+                                              e["webpage_url"], source="SoundCloud"))
+
+    ts = [threading.Thread(target=f, daemon=True) for f in (music, videos, cloud)]
     for t in ts:
         t.start()
     for t in ts:
@@ -372,9 +452,10 @@ def search(query: str, tools: Tools, limit: int = 5, timeout: float = 90) -> lis
     for r in out_music + out_video:
         if r.id not in seen:
             seen.add(r.id); results.append(r)
+    results = results[:limit] + out_cloud
     if not results:
         raise DownloadError(errors[0] if errors else f"Nothing found for “{query}”.")
-    return results[:limit]
+    return results
 
 
 # ---------------------------------------------------------------- download
@@ -389,8 +470,9 @@ def clean_metadata(info: dict) -> dict:
 
     YouTube Music songs carry real metadata (track, artists, album). Ordinary videos only have a
     title like 'Artist - Song (Official Video)' and a channel name, so those are parsed."""
-    title = info.get("track") or ""
-    artists = list(info.get("artists") or ([info["artist"]] if info.get("artist") else []))
+    cloud = track_id(info).startswith("sc:")
+    title = "" if cloud else info.get("track") or ""        # SoundCloud: the same as the upload's title
+    artists = [] if cloud else list(info.get("artists") or ([info["artist"]] if info.get("artist") else []))
     album = info.get("album") or ""
     if not title:
         t = _CLUTTER.sub("", info.get("title") or info.get("id") or "").strip()
@@ -401,6 +483,8 @@ def clean_metadata(info: dict) -> dict:
             a, t = t.split(" – ", 1)
             artists = [a.strip()]
         title = t.strip()
+    if not artists and cloud:
+        artists = list(info.get("artists") or [])
     if not artists:
         ch = info.get("channel") or info.get("uploader") or ""
         ch = re.sub(r"\s*-\s*Topic$", "", ch)
@@ -416,7 +500,8 @@ def clean_metadata(info: dict) -> dict:
         "album": album or title,           # a single: album named after the song
         "year": year,
         "track_no": int(info.get("track_number") or 0) if album else 0,
-        "url": f"https://www.youtube.com/watch?v={info.get('id')}",
+        "url": f"{info.get('webpage_url') or 'https://soundcloud.com'} SoundCloud:{info.get('id')}" if cloud
+               else f"https://www.youtube.com/watch?v={info.get('id')}",
     }
 
 
@@ -481,7 +566,8 @@ def download(urls: list[str], out_dir: str, tools: Tools, progress: ProgressFn |
     os.makedirs(out_dir, exist_ok=True)
     args = _base_args(tools) + [
         "--no-playlist", "--ignore-errors", "--no-overwrites", "--no-mtime", "--newline", "--progress",
-        "-f", "bestaudio[ext=m4a]/bestaudio/best",
+        # never SoundCloud's 30-second previews
+        "-f", "bestaudio[ext=m4a][format_id!*=preview]/bestaudio[format_id!*=preview]/best[format_id!*=preview]",
         "-x", "--audio-format", "m4a", "--audio-quality", "0",
         "--embed-thumbnail", "--convert-thumbnails", "jpg",
         # square cover: centre crop of the (usually 16:9) video thumbnail
@@ -530,7 +616,7 @@ def download(urls: list[str], out_dir: str, tools: Tools, progress: ProgressFn |
             os.remove(info_path)
         except OSError:
             pass
-        files.append(Downloaded(path, vid, meta))
+        files.append(Downloaded(path, track_id(info), meta))
     errors = []
     if len(files) < total:
         msgs = [l for l in err.splitlines() if l.startswith("ERROR")]

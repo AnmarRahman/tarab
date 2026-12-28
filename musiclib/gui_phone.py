@@ -325,11 +325,11 @@ class YouTubeDialog(QDialog):
 
     def __init__(self, main):
         super().__init__(main)
-        self.setWindowTitle("Download from YouTube")
+        self.setWindowTitle("Download songs")
         self.resize(640, 160)
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel("A song name to search for (add the artist for a better match), or a YouTube / "
-                             "YouTube Music link (a song, an album or a whole playlist):"))
+        lay.addWidget(QLabel("A song name to search for (add the artist for a better match), or a YouTube, "
+                             "YouTube Music or SoundCloud link (a song, an album or a whole playlist):"))
         self.link = QLineEdit(); lay.addWidget(self.link)
         cb = QGuiApplication.clipboard().text()
         if dl.parse_link(cb):
@@ -349,7 +349,7 @@ class YouTubeDialog(QDialog):
         if not t:
             return
         if "http" in t and not dl.parse_link(t):
-            QMessageBox.warning(self, "Link", "That isn't a YouTube or YouTube Music link.")
+            QMessageBox.warning(self, "Link", "That isn't a YouTube, YouTube Music or SoundCloud link.")
             return
         self.accept()
 
@@ -365,10 +365,10 @@ class ResultsDialog(QDialog):
         self.results = results
         lay = QVBoxLayout(self)
         lay.addWidget(QLabel("Pick the song to download. 🎵 YouTube Music results get clean title, artist and "
-                             "album tags; ▶ YouTube results are videos."))
+                             "album tags; ▶ YouTube results are videos; ☁ SoundCloud is often remixes and edits."))
         self.list = QListWidget()
         for i, r in enumerate(results):
-            mark = "🎵" if r.source == "YouTube Music" else "▶"
+            mark = r.mark
             best = "   ★ best match" if i == 0 and r.source == "YouTube Music" else ""
             it = QListWidgetItem(f"{mark}  {r.label()}{best}")
             it.setToolTip(r.url)
@@ -484,7 +484,7 @@ def _download(main, svc, text: str, current_playlist: str | None, query: str = "
         try:
             return svc.prepare(text, None, (lambda m: progress(0, 0, m)) if progress else None)
         except dl.DownloadError as e:
-            link, song = dl.parse_link(text), query or getattr(e, "song", "")
+            link, song = dl.parse_link(text), query or getattr(e, "song", "") or getattr(dl.parse_link(text), "name", "")
             if not dl.problems_of(e) or not link or link.kind != "video" or not song:
                 raise
             problem = dl.problems_of(e)[0]              # refused by YouTube: look for other versions
@@ -525,7 +525,7 @@ def _download(main, svc, text: str, current_playlist: str | None, query: str = "
                 ref = exact[0] if exact else None
             prop.playlist = ref or svc.new_playlist_ref(name)
         plan = svc.build_plan(prop)
-        plan.title = f"Add from YouTube: {prop.title[:60]}"
+        plan.title = f"Download: {prop.title[:60]}"
         if not plan.ops:
             svc.cancel(prop.id)
             QMessageBox.information(main, "Nothing to do", svc.playlist_effect(prop).replace("**", ""))

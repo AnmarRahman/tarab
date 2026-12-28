@@ -13,6 +13,7 @@ from .util import long_path
 
 SPOTIFY_RE = re.compile(r"(?:open\.spotify\.com/track/|spotify:track:)([A-Za-z0-9]{22})")
 # written into the comment tag of songs this app downloads from YouTube
+SOUNDCLOUD_RE = re.compile(r"soundcloud\.com/\S* SoundCloud:(\d+)")      # written by downloader.clean_metadata
 YOUTUBE_RE = re.compile(r"(?:youtube\.com/watch\?(?:[^\s]*&)?v=|youtu\.be/)([A-Za-z0-9_-]{11})")
 ISRC_RE = re.compile(r"\b([A-Z]{2}[A-Z0-9]{3}\d{7})\b")
 
@@ -181,6 +182,8 @@ def read_track(path: str) -> Track:
         m = YOUTUBE_RE.search(blob or "")
         if m:
             t.youtube_id = m.group(1)
+        elif m := SOUNDCLOUD_RE.search(blob or ""):
+            t.youtube_id = "sc:" + m.group(1)
         if not t.isrc:
             m = re.search(r"ISRC[:=\s]+([A-Z]{2}[A-Z0-9]{3}\d{7})", blob or "", re.I)
             if m:

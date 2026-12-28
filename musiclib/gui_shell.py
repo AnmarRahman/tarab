@@ -349,7 +349,7 @@ class Sidebar(QWidget):
         b = round_button("plus", 30); b.setToolTip("Create playlist")
         b.clicked.connect(main.new_playlist); lib_head.addWidget(b)
         b = round_button("down", 30)
-        b.setToolTip("Search or download from YouTube / YouTube Music"); b.clicked.connect(main.download)
+        b.setToolTip("Search or download from YouTube and SoundCloud"); b.clicked.connect(main.download)
         lib_head.addWidget(b)
         v.addLayout(lib_head)
         self.library = QListWidget(); self.library.setObjectName("library")
@@ -410,7 +410,7 @@ class HomePage(QWidget):
         self.hello = label("", "h1"); v.addWidget(self.hello)
         self.sub = label("", "subtle"); v.addWidget(self.sub)
         actions = FlowLayout()
-        b = primary(QPushButton("↓  Download from YouTube")); b.clicked.connect(main.download); actions.addWidget(b)
+        b = primary(QPushButton("↓  Download songs")); b.clicked.connect(main.download); actions.addWidget(b)
         b = QPushButton("＋  New playlist"); b.clicked.connect(main.new_playlist); actions.addWidget(b)
         b = QPushButton("📂  Add songs from your PC"); b.clicked.connect(main.import_songs); actions.addWidget(b)
         actions.addStretch(1)
@@ -814,8 +814,8 @@ class SettingsPage(QWidget):
 
         f, c = card("Add music")
         grid = QGridLayout(); grid.setHorizontalSpacing(12); grid.setVerticalSpacing(8)
-        items = [("↓  Download from YouTube…", main.download,
-                  "A song, an album or a whole playlist from YouTube or YouTube Music."),
+        items = [("↓  Download songs…", main.download,
+                  "A song, an album or a whole playlist from YouTube, YouTube Music or SoundCloud."),
                  ("📂  Add songs from your PC…", main.import_songs,
                   "Songs you downloaded some other way (files or a whole folder). Songs you already have "
                   "aren't stored twice."),

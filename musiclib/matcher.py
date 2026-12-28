@@ -23,7 +23,7 @@ STRENGTH = {"identical": 4, "spotify-id": 3, "youtube-id": 3, "isrc": 3, "tags":
 LABEL = {
     "identical": "Identical files (same bytes)",
     "spotify-id": "Same Spotify track ID",
-    "youtube-id": "Same YouTube video",
+    "youtube-id": "Same YouTube video or SoundCloud track",
     "isrc": "Same ISRC",
     "tags": "Same artist + title, similar length",
     "filename": "Same file name, similar length (no tags)",

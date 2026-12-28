@@ -450,7 +450,7 @@ class SearchView(discord.ui.View):
             desc = r.source + (f" · {dl.fmt_secs(r.duration)}" if r.duration else "") + \
                 (" · best match" if i == 0 and r.source == "YouTube Music" else "")
             opts.append(discord.SelectOption(label=title[:100], value=str(i), description=desc[:100],
-                                             emoji="🎵" if r.source == "YouTube Music" else "▶️"))
+                                             emoji=r.mark))
         self.pick = discord.ui.Select(placeholder="Choose the song to download…", options=opts, row=0)
         self.pick.callback = self._picked
         self.add_item(self.pick)
@@ -468,11 +468,11 @@ class SearchView(discord.ui.View):
         lines = []
         for i, r in enumerate(self.results, 1):
             extra = " · " + dl.fmt_secs(r.duration) if r.duration else ""
-            tag = "🎵 **YouTube Music**" if r.source == "YouTube Music" else "▶️ YouTube"
+            tag = f"{r.mark} " + ("**YouTube Music**" if r.source == "YouTube Music" else r.source)
             lines.append(f"**{i}.** [{r.title[:80]}]({r.url})" + (f" — {r.artist[:40]}" if r.artist else "") +
                          f"\n   {tag}{extra}")
         e = discord.Embed(title=f"🔍 {self.query[:200]}", description="\n".join(lines)[:3900], color=COLOR)
-        e.set_footer(text="🎵 YouTube Music results download with clean title/artist/album tags."
+        e.set_footer(text="🎵 YouTube Music has the cleanest names. ☁️ SoundCloud is often remixes and edits."
                      + (f"  Playlist: {self.playlist}" if self.playlist else ""))
         return e
 
@@ -543,7 +543,7 @@ class SongListView(discord.ui.View):
             opts = [discord.SelectOption(
                 label=(r.title + (f" — {r.artist}" if r.artist else ""))[:100], value=str(i), default=s.pick == i,
                 description=(r.source + (f" · {dl.fmt_secs(r.duration)}" if r.duration else ""))[:100],
-                emoji="🎵" if r.source == "YouTube Music" else "▶️") for i, r in enumerate(s.results)]
+                emoji=r.mark) for i, r in enumerate(s.results)]
             opts.append(discord.SelectOption(label="Leave this song out", value="none", emoji="❌",
                                              default=s.pick is None))
             self.result_sel = discord.ui.Select(placeholder="Take this result instead…", options=opts, row=1)
@@ -568,7 +568,7 @@ class SongListView(discord.ui.View):
                 to = ", ".join(p.name + (" (new)" if p.path is None else "") for p in s.playlists)
                 lines.append(f"✅ **{i}.** [{r.title[:60]}]({r.url})" + (f" – {r.artist[:40]}" if r.artist else "") +
                              (f" ({dl.fmt_secs(r.duration)})" if r.duration else "") +
-                             ("" if r.source != "YouTube" else " ▶️") + (f" → **{to[:80]}**" if to else ""))
+                             ("" if r.source in ("YouTube Music", "Link") else f" {r.mark}") + (f" → **{to[:80]}**" if to else ""))
             else:
                 lines.append(f"❌ **{i}.** {s.query[:80]}: {s.error[:120] or 'left out'}")
         text = ""
@@ -859,7 +859,7 @@ class MusicBot(discord.Client):
         if not link:
             if "http" in text:
                 if self.message_content or (self.user and self.user.mentioned_in(message)):
-                    await message.reply("I only take YouTube and YouTube Music links.", mention_author=False)
+                    await message.reply("I only take YouTube, YouTube Music and SoundCloud links (a song or a playlist).", mention_author=False)
                 return
             if len(text) >= 2 and not text.startswith(("/", "!")):   # a song name: search for it
                 await self.run_search(text, playlists, message.channel)
@@ -993,7 +993,8 @@ class MusicBot(discord.Client):
                                "adding “audio” or “lyrics”.")
             return
         view = SearchView(self, query, rest, playlist)
-        why = "is age-restricted" if problem.kind == dl.AGE else "was blocked by YouTube's bot check"
+        why = {dl.AGE: "is age-restricted", dl.BOT: "was blocked by YouTube's bot check"}.get(
+            problem.kind, "can't be downloaded from SoundCloud")
         text = f"🔁 That version of **{query[:150]}** {why}. Pick another one:"
         if rest[-1].id == problem.video_id:
             text += "\n(The last one is the same version again, for trying later.)"
@@ -1022,6 +1023,7 @@ class MusicBot(discord.Client):
         refused, song = await self._download_and_ask(lambda progress: svc.prepare(text, refs, progress), close,
                                                      "\n".join(notes)[:1000], status)
         link = dl.parse_link(text)
+        song = song or (link.name if link else "")
         if refused and link and link.kind == "video" and (query or song):
             refused[0].video_id = refused[0].video_id or link.video_id
             await self.offer_versions(refused[0], query or song, results or [], playlist_name, status.channel)
@@ -1108,20 +1110,20 @@ def register_commands(bot: MusicBot):
         bot.cfg.update(botconfig.update(channel_id=interaction.channel_id, owner_id=interaction.user.id))
         await interaction.response.send_message(
             "🎵 This is now the music channel. Type a song name to search for it (several songs: one per "
-            "line, `song > playlist` to say where each goes), or paste a YouTube or YouTube "
+            "line, `song > playlist` to say where each goes), or paste a YouTube, SoundCloud or YouTube "
             "Music link (a song or a whole playlist, optionally followed by a playlist name). Or use `/search` "
             "and `/add`. Also: `/newplaylist`, "
             "`/remove`, `/playlists`, `/show`, `/cover`, `/rename`, `/move`, `/scan`, `/undo`, `/update`. Send a picture with a "
             "playlist's name to make it that playlist's cover.")
 
-    @tree.command(name="add", description="Download a YouTube / YouTube Music song or playlist into your library")
-    @app_commands.describe(link="YouTube or YouTube Music link", playlist="Playlist to add it to (optional; several: separate with commas)")
+    @tree.command(name="add", description="Download a song or playlist from YouTube, YouTube Music or SoundCloud")
+    @app_commands.describe(link="YouTube, YouTube Music or SoundCloud link", playlist="Playlist to add it to (optional; several: separate with commas)")
     @app_commands.autocomplete(playlist=playlist_autocomplete)
     async def add_cmd(interaction: discord.Interaction, link: str, playlist: str | None = None):
         if await deny(interaction):
             return
         if not dl.parse_link(link):
-            return await interaction.response.send_message("That isn't a YouTube or YouTube Music link.",
+            return await interaction.response.send_message("That isn't a YouTube, YouTube Music or SoundCloud link.",
                                                            ephemeral=True)
         # a normal channel message (an interaction reply can only be edited for 15 minutes)
         await interaction.response.send_message(f"🔗 {link}" + (f"  →  {playlist}" if playlist else ""))
@@ -1215,7 +1217,7 @@ def register_commands(bot: MusicBot):
             await bot.send_covers()
         bot.loop.create_task(follow())
 
-    @tree.command(name="search", description="Search YouTube Music / YouTube by song name, then pick one to download")
+    @tree.command(name="search", description="Search YouTube Music, YouTube and SoundCloud by song name, then pick one")
     @app_commands.describe(query="Song name (add the artist for a better match)",
                            playlist="Playlist(s), separated by commas (optional; you can also choose after the download)")
     @app_commands.autocomplete(playlist=playlist_autocomplete)

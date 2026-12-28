@@ -807,7 +807,7 @@ class PlaylistsTab(QWidget):
         bl.addWidget(self.shuffle_btn)
         add = QPushButton("+  Add songs"); add.setObjectName("pill")
         m = QMenu(add)
-        m.addAction("Search or paste a YouTube link…", self._youtube)
+        m.addAction("Search or paste a link…", self._youtube)
         m.addAction("From your library…", self._add)
         m.addSeparator()
         m.addAction("Song files from your PC…", self._import_files)

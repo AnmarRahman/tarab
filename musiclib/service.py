@@ -271,7 +271,7 @@ class MusicService:
                 progress: Progress | None = None) -> Proposal:
         link = dl.parse_link(text)
         if not link:
-            raise dl.DownloadError("That isn't a YouTube or YouTube Music link.")
+            raise dl.DownloadError("That isn't a YouTube, YouTube Music or SoundCloud link.")
         tools = self.tools()
         if not tools.ok:
             raise dl.DownloadError("This PC is missing: " + "; ".join(tools.missing()))
@@ -291,7 +291,7 @@ class MusicService:
         link = dl.parse_link(query)
         if not link:
             if "http" in query:
-                raise dl.DownloadError("not a YouTube or YouTube Music link")
+                raise dl.DownloadError("not a YouTube, YouTube Music or SoundCloud link")
             return dl.search(query, tools)
         if link.kind != "video":
             raise dl.DownloadError("that's a whole playlist: send its link in a message of its own")
@@ -328,7 +328,8 @@ class MusicService:
         todo = []
         for e in pr.entries:
             if e.id in by_vid:
-                prop.have.append((e.title, by_vid[e.id]))
+                known = lib.track(by_vid[e.id])
+                prop.have.append(((known and known.title) or e.title, by_vid[e.id]))
                 prop.have_ids[e.id] = by_vid[e.id]
             else:
                 todo.append(e)
@@ -392,7 +393,8 @@ class MusicService:
             if s.entry.id not in paths:
                 why = next((p.kind for p in prop.failed if getattr(p, "video_id", "") == s.entry.id), "")
                 lines.append(f"⚠️ {name}: " + {dl.AGE: "that version is age-restricted",
-                                               dl.BOT: "blocked by YouTube's bot check"}.get(
+                                               dl.BOT: "blocked by YouTube's bot check",
+                                               dl.LOCKED: "copy-protected or only a preview on SoundCloud"}.get(
                                                    why, "couldn't be downloaded"))
                 continue
             to = ", ".join(r.name + (" (new)" if r.path is None else "") for r in s.playlists)
