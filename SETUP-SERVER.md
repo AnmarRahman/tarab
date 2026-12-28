@@ -112,6 +112,8 @@ Other commands:
 
 - `/playlists` lists your playlists.
 - `/show` lists the songs in a playlist.
+- `/addto` puts a song you already have into playlists: start typing its name and pick it, choose the
+  playlists, press **Add**. You can also paste the file's path as a message: `C:\…\Song.mp3 > Gym Mix`.
 - `/remove` takes a song out of a playlist. Pick the playlist, start typing the song's name and pick
   it from the list. Set `from_library` to True to take it out of the whole library instead: out of
   every playlist, and the file goes to the quarantine folder (not deleted). The bot shows what will

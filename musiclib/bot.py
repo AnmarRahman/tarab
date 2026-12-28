@@ -24,7 +24,7 @@ from . import downloader as dl
 from . import jellyfin
 from .covers import prepare_cover
 from .ops import LibraryBusy
-from .service import MusicService, PlaylistRef, Proposal, Removal, SongPick, parse_song_list
+from .service import MusicService, PlaylistRef, Proposal, Removal, SongPick, is_file_path, parse_song_list
 
 log = logging.getLogger("musicbot")
 VIEW_TIMEOUT = 24 * 3600
@@ -112,7 +112,8 @@ class ProposalView(discord.ui.View):
         self.rename_btn = discord.ui.Button(label="Rename song", style=discord.ButtonStyle.secondary, emoji="✏️",
                                             row=4, disabled=not prop.items)
         self.rename_btn.callback = self._rename
-        self.add_item(self.rename_btn)
+        if prop.link.kind != "library":     # a song you already have keeps its name
+            self.add_item(self.rename_btn)
         self.add_item(self.cancel_btn)
         self._sync()
 
@@ -161,7 +162,8 @@ class ProposalView(discord.ui.View):
         p = self.prop
         e = discord.Embed(title=p.title[:250], url=p.link.url or None, color=COLOR, description="\n".join(
             self.bot.service.describe_songs(p) if p.songs else self.bot.service.describe(p))[:3900])
-        target = ", ".join(r.name + (" (new)" if r.path is None else "") for r in p.playlists) or "— library only —"
+        target = ", ".join(r.name + (" (new)" if r.path is None else "") for r in p.playlists) or (
+            "— none chosen yet —" if p.link.kind == "library" else "— library only —")
         if not p.songs:
             e.add_field(name="Playlists" if len(p.playlists) > 1 else "Playlist", value=target[:1000], inline=False)
         if self.result:
@@ -311,16 +313,16 @@ class ProposalView(discord.ui.View):
 
     async def _cancel(self, interaction: discord.Interaction):
         self.bot.service.cancel(self.prop.id)
-        self.result = "✖️ Cancelled: nothing was added and the download was thrown away."
+        gone = "" if self.prop.link.kind == "library" else " and the download was thrown away"
+        self.result = f"✖️ Cancelled: nothing was added{gone}."
         self._finish()
-        await interaction.response.edit_message(content="✖️ Cancelled. Nothing was changed and the download "
-                                                        "was thrown away.", embed=self.embed(), view=None)
+        await interaction.response.edit_message(content=f"✖️ Cancelled. Nothing was changed{gone}.", embed=self.embed(), view=None)
 
     async def on_timeout(self):
         self.bot.service.cancel(self.prop.id)
         if self.message:
             try:
-                await self.message.edit(content="⌛ Expired, nothing was changed. Send the link again.", view=None)
+                await self.message.edit(content="⌛ Expired, nothing was changed. Send it again.", view=None)
             except discord.HTTPException:
                 pass
 
@@ -857,6 +859,8 @@ class MusicBot(discord.Client):
         text, playlists = songs[0]
         link = dl.parse_link(text)
         if not link:
+            if is_file_path(text):          # a song's file, pasted: it's in the library already
+                return await self.run_add_existing(text, playlists, message.channel)
             if "http" in text:
                 if self.message_content or (self.user and self.user.mentioned_in(message)):
                     await message.reply("I only take YouTube, YouTube Music and SoundCloud links (a song or a playlist).", mention_author=False)
@@ -1016,6 +1020,34 @@ class MusicBot(discord.Client):
         await status.edit(content="Pick the right one below:", embed=view.embed(), view=view)
         view.message = status
 
+    async def run_add_existing(self, song: str, playlist_name: str, channel):
+        """/addto, or a pasted file path: put a song you already have into playlists (after pressing Add)."""
+        svc = self.service
+        status = await channel.send("⏳ Looking in your library…")
+        try:
+            path, close = await asyncio.to_thread(svc.resolve_song, song, None)
+            if not path and not close:      # added a moment ago?
+                await asyncio.to_thread(svc.rescan)
+                path, close = await asyncio.to_thread(svc.resolve_song, song, None)
+            if not path:
+                name = "that song" if song.startswith("s:") else f"“{song[:300]}”"
+                if not close:
+                    return await status.edit(content=f"⚠️ I can't find {name} in your library.")
+                lines = [f"Several songs match {name}. Use `/addto` and pick one from the list while typing:"]
+                return await status.edit(content="\n".join(lines + [f"• {label}" for label, _ in close[:10]])[:1900])
+            refs, near, notes = await asyncio.to_thread(svc.resolve_playlists, playlist_name)
+            prop = await asyncio.to_thread(svc.prepare_existing, path, refs)
+        except dl.DownloadError as e:
+            return await status.edit(content=f"⚠️ {str(e)[:1800]}")
+        except Exception as e:
+            log.exception("addto failed")
+            return await status.edit(content=f"⚠️ That didn't work: {type(e).__name__}: {str(e)[:1500]}")
+        view = ProposalView(self, prop, near)
+        if not refs and not notes:
+            notes = ["Choose one or more playlists below, then press **Add**."]
+        await status.edit(content="\n".join(notes)[:1900] or None, embed=view.embed(), view=view)
+        view.message = status
+
     async def run_add(self, text: str, playlist_name: str, status: discord.Message | discord.WebhookMessage,
                       query: str = "", results: list | None = None):
         svc = self.service
@@ -1113,7 +1145,7 @@ def register_commands(bot: MusicBot):
             "line, `song > playlist` to say where each goes), or paste a YouTube, SoundCloud or YouTube "
             "Music link (a song or a whole playlist, optionally followed by a playlist name). Or use `/search` "
             "and `/add`. Also: `/newplaylist`, "
-            "`/remove`, `/playlists`, `/show`, `/cover`, `/rename`, `/move`, `/scan`, `/undo`, `/update`. Send a picture with a "
+            "`/addto`, `/remove`, `/playlists`, `/show`, `/cover`, `/rename`, `/move`, `/scan`, `/undo`, `/update`. Send a picture with a "
             "playlist's name to make it that playlist's cover.")
 
     @tree.command(name="add", description="Download a song or playlist from YouTube, YouTube Music or SoundCloud")
@@ -1129,6 +1161,22 @@ def register_commands(bot: MusicBot):
         await interaction.response.send_message(f"🔗 {link}" + (f"  →  {playlist}" if playlist else ""))
         status = await interaction.channel.send("⏳ Looking the link up…")
         await bot.run_add(link, playlist or "", status)
+
+    async def library_song_autocomplete(interaction: discord.Interaction, current: str):
+        from .service import song_key
+        hits = await asyncio.to_thread(bot.service.search_songs, current, None, 25)
+        return [app_commands.Choice(name=label[:100] or "?", value=song_key(p)) for label, p in hits]
+
+    @tree.command(name="addto", description="Put a song you already have into a playlist")
+    @app_commands.describe(song="Start typing its name and pick it (or paste the file's path)",
+                           playlist="Playlist to add it to (optional; several: separate with commas)")
+    @app_commands.autocomplete(song=library_song_autocomplete, playlist=playlist_autocomplete)
+    async def addto_cmd(interaction: discord.Interaction, song: str, playlist: str | None = None):
+        if await deny(interaction):
+            return
+        await interaction.response.send_message("🎵 Add a song from your library" +
+                                                (f"  →  {playlist}" if playlist else ""))
+        await bot.run_add_existing(song, playlist or "", interaction.channel)
 
     @tree.command(name="newplaylist", description="Create a new, empty playlist")
     @app_commands.describe(name="Name of the new playlist")

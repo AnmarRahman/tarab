@@ -55,6 +55,11 @@ class SongPick:
     playlists: list[PlaylistRef] = field(default_factory=list)
 
 
+def is_file_path(text: str) -> bool:
+    """A pasted Windows path (C:\\…, \\\\server\\…, "…" from Copy as path) instead of a song name."""
+    return bool(re.match(r"""["'\s]*(?:file:///)?(?:[A-Za-z]:[\\/]|\\\\)""", text or ""))
+
+
 def parse_song_list(text: str) -> list[tuple[str, str]]:
     """[(song name or link, playlist names)] from a message with one song per line.
 
@@ -290,6 +295,8 @@ class MusicService:
             raise dl.DownloadError("This PC is missing: " + "; ".join(tools.missing()))
         link = dl.parse_link(query)
         if not link:
+            if is_file_path(query):
+                raise dl.DownloadError("that's a file, not a song name: send its path in a message of its own")
             if "http" in query:
                 raise dl.DownloadError("not a YouTube, YouTube Music or SoundCloud link")
             return dl.search(query, tools)
@@ -371,7 +378,11 @@ class MusicService:
                                  "the download is set aside")
             shown += 1
         for title, path in prop.have:
-            if shown < limit:
+            if prop.link.kind == "library":
+                inside = [r.name for r in self.playlists_containing(path)]
+                lines.append(f"🎵 In your library: `{rel(path)}`")
+                lines.append("Playlists it's in now: " + (", ".join(inside[:15]) or "none"))
+            elif shown < limit:
                 lines.append(f"✅ **{title}** — already in your library (`{rel(path)}`), not downloaded again")
             shown += 1
         if shown > limit:
@@ -518,6 +529,8 @@ class MusicService:
 
     def playlist_effect(self, prop: Proposal, limit: int = 12) -> str:
         targets = prop.targets()
+        if not targets and prop.link.kind == "library":
+            return "Nothing yet: choose a playlist first."
         if not targets:
             return "No playlist chosen: the songs only go into the library."
         lines = []
@@ -643,6 +656,8 @@ class MusicService:
                     self._drop_staging(prop)
 
     def _drop_staging(self, prop: Proposal):
+        if not prop.staging:        # nothing was downloaded
+            return
         sr = norm_path(self.staging_root())
         if norm_path(prop.staging).startswith(sr + os.sep):
             shutil.rmtree(long_path(prop.staging), ignore_errors=True)
@@ -665,15 +680,48 @@ class MusicService:
 
     def search_songs(self, query: str, ref: PlaylistRef | None = None, limit: int = 25) -> list[tuple[str, str]]:
         """[(label, path)] of songs in the playlist (or the whole library) matching the text."""
+        if is_file_path(query):
+            return [(self.song_label(p), p) for p in self.songs_at(query, ref)[:limit]]
         key = norm_text(query or "")
+        words = key.split()
         out = []
         for p in self._candidates(ref):
             label = self.song_label(p)
-            if not key or key in norm_text(label) or key in norm_text(os.path.basename(p)):
+            text = norm_text(label) + " " + norm_text(os.path.basename(p))
+            if all(w in text for w in words):
                 out.append((label, p))
                 if len(out) >= limit:
                     break
         return out
+
+    def songs_at(self, pasted: str, ref: PlaylistRef | None = None) -> list[str]:
+        """Library songs a pasted path means: that file, or the songs in that folder. The path may be another
+        PC's (a mapped drive or share), so its last folders are compared with the library's own."""
+        text = re.sub(r"^file:///", "", (pasted or "").strip().strip("\"'").strip())
+
+        def parts(p: str) -> list[str]:         # a Discord message can lose double spaces
+            return [" ".join(x.split()) for x in norm_path(p).split(os.sep) if x.strip()]
+        want, top = parts(text), len(parts(self.root))
+        files, inside = [], []
+        for p in self._candidates(ref):
+            have = parts(p)[top:]
+            if want[-len(have):] == have:
+                files.append(p)
+            elif any(want[-n:] == have[:n] for n in range(len(have) - 1, 1, -1)):
+                inside.append(p)
+        return files or inside
+
+    def prepare_existing(self, path: str, playlists: list[PlaylistRef]) -> Proposal:
+        """A song that is already in the library, to be put into playlists. Nothing is downloaded or moved."""
+        self.rescan()
+        if not self.library().track(path) or not os.path.exists(long_path(path)):
+            raise dl.DownloadError("That song isn't in your library any more.")
+        label = self.song_label(path)
+        pid = "a" + _dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
+        prop = Proposal(pid, dl.Link("", "library"), label, "", list(playlists), have=[(label, path)])
+        with self._lock:
+            self.proposals[pid] = prop
+        return prop
 
     def resolve_song(self, value: str, ref: PlaylistRef | None) -> tuple[str | None, list[tuple[str, str]]]:
         """(path, close matches). value is a song_key() from autocomplete, or typed text."""

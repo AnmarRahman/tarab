@@ -1408,7 +1408,7 @@ class BotWiringTests(unittest.TestCase):
                     await b.close()
                     return names, why
                 names, why = asyncio.run(build())
-                self.assertEqual(names, ["add", "cover", "link", "move", "newplaylist", "playlists", "remove", "rename", "scan", "search", "show", "status", "undo", "update"])
+                self.assertEqual(names, ["add", "addto", "cover", "link", "move", "newplaylist", "playlists", "remove", "rename", "scan", "search", "show", "status", "undo", "update"])
                 self.assertIn("owner", why[0])
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -1817,6 +1817,98 @@ class SoundCloudTests(unittest.TestCase):
         from musiclib.tags import SOUNDCLOUD_RE, YOUTUBE_RE
         self.assertEqual(SOUNDCLOUD_RE.search(m["url"]).group(1), "9")      # recognised when sent again
         self.assertIsNone(YOUTUBE_RE.search(m["url"]))
+
+
+class AddExistingSongTests(unittest.TestCase):
+    """/addto and pasted file paths: a song from the library goes into playlists, nothing is downloaded."""
+    tearDown = ServiceTests.tearDown
+    _names = SeveralPlaylistsTests._names
+
+    def setUp(self):
+        ServiceTests.setUp(self)
+        from mutagen.mp4 import MP4
+        d = os.path.join(self.root, "Library", "Frank Ocean", "Summer Remains")
+        os.makedirs(d)
+        self.song = os.path.join(d, "Frank Ocean -  Summer Remains.m4a")
+        shutil.copy2(OPEN_ROAD, self.song)
+        f = MP4(self.song)                      # tags that don't look like the file's name
+        f.tags.clear()
+        f["\xa9nam"], f["\xa9ART"] = ["Frank Ocean - Summer Remains (Mastered) 2018"], ["HackTM"]
+        f.save()
+
+    def test_paths_from_another_pc(self):
+        svc = MusicService(self.root)
+        tail = r"Library\Frank Ocean\Summer Remains"
+        for p in (self.song, f'"{self.song}"', "M:\\MUSIC\\" + tail + r"\Frank Ocean -  Summer Remains.m4a",
+                  r"\\10.0.0.9\share\x" + "\\" + tail + r"\Frank Ocean - Summer Remains.m4a",
+                  "M:/MUSIC/Library/frank ocean/Summer Remains/Frank Ocean -  Summer Remains.m4a",
+                  "M:\\MUSIC\\" + tail, "M:\\MUSIC\\" + tail + "\\"):
+            self.assertEqual(svc.resolve_song(p, None), (self.song, []), p)
+        for p in (r"C:\Windows\notepad.exe", r"M:\MUSIC\Library\Frank Ocean\Other.m4a", "C:\\"):
+            self.assertEqual(svc.resolve_song(p, None), (None, []), p)
+        self.assertEqual(svc.resolve_song("summer remains frank", None)[0], self.song)   # words in any order
+
+    def _run(self, go):
+        from musiclib import botconfig  # noqa: F401
+        from musiclib.bot import MusicBot
+
+        async def outer():
+            b = MusicBot({"library_root": self.root, "owner_id": 1, "channel_id": 2}, True)
+
+            async def after(playlists=None):
+                return ""
+            b.jellyfin_after_change = after
+            await go(b, FakeChannel())
+            await b.close()
+        asyncio.run(outer())
+
+    def test_message_with_a_path(self):
+        before = snapshot(self.root)
+
+        async def go(b, ch):
+            msg = mock.Mock(content=f'"{self.song}" > Summer Mix', attachments=[], channel=ch)
+            msg.author.bot, msg.author.id, ch.id = False, 1, 2
+            await b.on_message(msg)
+            card = ch.sent[-1].last["view"]
+            self.assertIn("HackTM - Frank Ocean - Summer Remains", card.embed().title)
+            self.assertNotIn("Rename song", [getattr(c, "label", None) for c in card.children])
+            self.assertEqual(snapshot(self.root), before)           # nothing until Add
+            await card._add(FakeInteraction())
+            self.assertIn("Added to **Summer Mix**", card.result)
+        self._run(go)
+        self.assertEqual(self._names("Summer Mix"), [os.path.basename(self.song)])
+        self.assertTrue(os.path.isfile(self.song))
+        svc = MusicService(self.root)
+        self.assertEqual(svc.undo(svc.last_batch()["id"]), [])
+        self.assertFalse(os.path.exists(os.path.join(self.root, "Playlists", "Summer Mix.m3u8")))
+
+    def test_card_needs_a_playlist_and_unknown_or_unclear_songs_are_explained(self):
+        async def go(b, ch):
+            before = snapshot(self.root)
+            await b.run_add_existing("summer remains", "", ch)
+            card = ch.sent[-1].last["view"]
+            self.assertTrue(card.add_btn.disabled)
+            card._change(add=[b.service.playlists()[0]])
+            self.assertFalse(card.add_btn.disabled)
+            it = FakeInteraction()
+            await card._cancel(it)
+            self.assertNotIn("download", it.edits[-1]["content"])
+            await b.run_add_existing("no such song at all", "", ch)
+            self.assertIn("can't find", ch.sent[-1].last["content"])
+            await b.run_add_existing("a", "", ch)
+            self.assertIn("Several songs match", ch.sent[-1].last["content"])
+            self.assertEqual(snapshot(self.root), before)
+        self._run(go)
+
+    def test_command_is_registered(self):
+        async def go(b, ch):
+            from musiclib.bot import register_commands
+            if not b.tree.get_command("addto"):
+                register_commands(b)
+            cmd = b.tree.get_command("addto")
+            self.assertEqual([p.name for p in cmd.parameters], ["song", "playlist"])
+            self.assertLessEqual(len(b.tree.get_commands()), 100)
+        self._run(go)
 
 
 if __name__ == "__main__":
